@@ -71,6 +71,7 @@ describe("middleware", () => {
       "/bff/api/v1/runs", "/bff/api/v1/runs/x.png", "/bff/x.svg/api/v1/runs",
       "/api/admin/kill-switch", "/api/admin/runs/x.png/resume",
       "/api/authx", "/api/auth-foo/x", "/_next/staticx", "/_next/imagex", "/favicon.icox", "/favicon.ico/x", "/a/favicon.ico", "/logo.png/",
+      "/x.html", "/x.js", "/x.json", "/x.css", "/x.txt", "/x.ico",
     ])("%s runs the middleware", async (p) => {
       expect((await compiled()).test(p)).toBe(true);
     });

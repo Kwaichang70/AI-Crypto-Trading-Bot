@@ -259,16 +259,16 @@ describe.each(ROUTES.filter((r) => r.name === "run resume" || r.name === "entrie
 
 // ---------------------------------------------------------------------------
 // WP17b-S-03: [id] must be a plain UUID, checked BEFORE the admin key read.
+// CF-97-60: and AFTER the session and role checks (no 400 for the unauthorised).
 // ---------------------------------------------------------------------------
 
 describe.each(ROUTES.filter((r) => r.hasId))("$name — WP17b-S-03 [id] validation", ({ importRoute, makeRequest, ctx }) => {
   it.each([".", "..", "not-a-uuid", "11111111-1111-1111-1111", ""])(
     "rejects id=%p with 400 before ever calling upstream or reading the admin key",
     async (badId) => {
-      // Even with NO admin key configured and NO session, an invalid id
-      // must still short-circuit to 400 -- proving the check runs first.
+      // An ADMIN with NO admin key configured and an invalid id still gets 400:
+      // the id check runs before the admin key is read or any upstream call.
       delete process.env.INTERNAL_ADMIN_API_KEY;
-      mockGetServerSession.mockResolvedValue(null);
       const fetchMock = jest.fn();
       global.fetch = fetchMock as unknown as typeof fetch;
 
@@ -279,6 +279,46 @@ describe.each(ROUTES.filter((r) => r.hasId))("$name — WP17b-S-03 [id] validati
       expect(fetchMock).not.toHaveBeenCalled();
     },
   );
+
+  it.each([".", "..", "not-a-uuid", "11111111-1111-1111-1111", ""])(
+    "id=%p with no session is 401, not 400 (CF-97-60)",
+    async (badId) => {
+      mockGetServerSession.mockResolvedValue(null);
+      const fetchMock = jest.fn();
+      global.fetch = fetchMock as unknown as typeof fetch;
+
+      const { POST } = await importRoute();
+      const res = await POST(makeRequest({ id: badId }), ctx(badId) as never);
+
+      expect(res.status).toBe(401);
+      expect(await res.json()).toEqual({ error: "Unauthorized" });
+      expect(fetchMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([".", "..", "not-a-uuid", "11111111-1111-1111-1111", ""])(
+    "id=%p for a viewer is 403, not 400 (CF-97-60)",
+    async (badId) => {
+      mockGetServerSession.mockResolvedValue({ user: { role: "viewer", email: "v@b.com" } });
+      mockIsAdmin.mockReturnValue(false);
+      const fetchMock = jest.fn();
+      global.fetch = fetchMock as unknown as typeof fetch;
+
+      const { POST } = await importRoute();
+      const res = await POST(makeRequest({ id: badId }), ctx(badId) as never);
+
+      expect(res.status).toBe(403);
+      expect(await res.json()).toEqual({ error: "Admin role required" });
+      expect(fetchMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it("an admin with a malformed id still gets the 400 body (CF-97-60)", async () => {
+    const { POST } = await importRoute();
+    const res = await POST(makeRequest({ id: "not-a-uuid" }), ctx("not-a-uuid") as never);
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ error: "Invalid run id" });
+  });
 
   it("accepts a well-formed UUID", async () => {
     const fetchMock = jest.fn().mockResolvedValue(okUpstream());

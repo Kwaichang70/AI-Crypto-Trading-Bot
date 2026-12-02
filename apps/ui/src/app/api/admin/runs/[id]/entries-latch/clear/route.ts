@@ -10,9 +10,10 @@
  * (forwarded unchanged, same rationale as the resume proxy).
  *
  *   1. Rejects cross-origin / non-JSON requests (WP17b-S-05).
- *   2. Validates `[id]` is a plain UUID BEFORE the admin key is ever read
+ *   2. Validates the NextAuth session and admin role (UI-level gate): 401 or
+ *      403 before anything about the request is judged (CF-97-60).
+ *   3. Validates `[id]` is a plain UUID BEFORE the admin key is ever read
  *      (WP17b-S-03).
- *   3. Validates the NextAuth session and admin role (UI-level gate).
  *   4. Reads INTERNAL_ADMIN_API_KEY from server-side env.
  *   5. Forwards `{ reason }` (+ `X-Live-Confirm-Token` when present) to
  *      FastAPI with X-Admin-Key added.
@@ -52,17 +53,18 @@ export async function POST(
   const rejected = checkSameOriginJsonRequest(request);
   if (rejected) return rejected;
 
-  // WP17b-S-03: validated BEFORE any session/admin-key work.
-  if (!isValidRunId(params.id)) {
-    return invalidRunIdResponse();
-  }
-
   const session = await getServerSession(authOptions);
   if (!session) {
     return Response.json({ error: "Unauthorized" }, { status: 401 });
   }
   if (!isAdmin(session)) {
     return Response.json({ error: "Admin role required" }, { status: 403 });
+  }
+
+  // CF-97-60: after the session and role checks, so an id-validation 400 never
+  // answers an unauthenticated or non-admin caller. Still before any admin-keyed fetch.
+  if (!isValidRunId(params.id)) {
+    return invalidRunIdResponse();
   }
 
   const adminKey = process.env.INTERNAL_ADMIN_API_KEY;
