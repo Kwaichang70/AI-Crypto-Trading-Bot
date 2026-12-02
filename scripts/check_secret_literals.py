@@ -10,10 +10,9 @@ Usage::
 
 Gate contract: the executor runs it on ``<parent>..<commit>`` in the throwaway worktree after the
 local commit and before the fast-forward; the gate tester repeats it on the pushed commit. Callers
-must block on any non-zero exit and record the summary line. Never use the staged default as a
-gate: an intent-to-add file is not in it. Pass ``--allow-empty`` only after
-``git diff --numstat <range>`` shows 0 added text lines (column 1 is ``0`` or ``-`` for every
-file).
+must block on any non-zero exit and record the summary line. Never use the staged default as a gate:
+an intent-to-add file is not in it. Pass ``--allow-empty`` only after ``git diff --numstat <range>``
+shows 0 added text lines (column 1 is ``0`` or ``-`` for every file).
 
 Only lines the diff ADDS are read (git run with ``--text``, bytes, split on the newline byte only).
 Rules, per added line of every non-binary file:
@@ -23,24 +22,23 @@ Rules, per added line of every non-binary file:
   ``*.pem``, ``*.key``, ``*.p12``, ``*.pfx``, ``id_rsa*`` or ``id_ed25519*`` file.
 * Always, exemptible: ``url-credentials`` (``scheme://user:PASSWORD@``, password of 12 or more
   characters with 3.0 bits per character, not a ``$`` reference or a word-shaped placeholder).
+* A name may carry a ``-`` or ``--`` prefix that starts the token (CF-97-66): ``-NAME = "..."``,
+  ``--api-key="..."``, ``--password=...``, ``--password "..."``; ``X-(A)-Key:`` is not a name.
 * Except in deny-listed files (lockfiles, ``*.map``, ``*.snap``, ``*.min.js``, ``*.min.css``,
   images, fonts, ``.pdf``): ``entropy``, a literal of 20 or more characters with 3.5 or more bits
   per character assigned to a name with a KEY, SECRET, TOKEN, PASSWORD, PASSPHRASE, HASH, DSN,
   PASSWD, PWD, CREDENTIAL or BEARER word (``NAME = "..."``, ``NAME := "..."``, ``NAME: "..."``,
-  ``name="..."``, ``"X-Api-Key": "..."``, ``os.environ["NAME"] = "..."``,
-  ``setenv("NAME", "...")``, ``os.getenv("NAME", "...")``, ``cfg.get("NAME", "...")``).
-  Config-like files (.json .yaml .yml .toml .ini .cfg .conf .sh .env*
-  Dockerfile* *.example) and .md files also get the unquoted ``NAME=value`` and ``NAME: value``
-  forms; .md gets nothing else.
+  ``name="..."``, ``"X-Api-Key": "..."``, ``os.environ["NAME"] = "..."``, ``setenv("NAME", "...")``,
+  ``os.getenv("NAME", "...")``, ``cfg.get("NAME", "...")``). Config-like files (.json .yaml .yml
+  .toml .ini .cfg .conf .sh .env* Dockerfile* *.example) and .md files also get the unquoted
+  ``NAME=value`` and ``NAME: value`` forms; .md gets nothing else.
   Skipped: whitespace or braces, whole ``$NAME`` / ``${NAME}`` / ``$(...)`` references, paths, URLs
   without credentials, e-mail addresses, UUIDs, word-segmented placeholders. ``${NAME:-default}``
   is judged by its default.
 
-A same-line comment ``secret-scan: allow (<reason: 8 to 201 characters, first a letter>)``
-exempts the exemptible rules and is reported on stderr. Output: ``path:line: WORD [rule]`` where
-WORD is a canonical name word or ``-``. No value, identifier, line text or git message is
-ever printed.
-
+A same-line comment ``secret-scan: allow (<reason: 8 to 201 characters, first a letter>)`` exempts
+the exemptible rules and is reported on stderr. Output: ``path:line: WORD [rule]`` where WORD is a
+canonical name word or ``-``. No value, identifier, line text or git message is ever printed.
 Exit: 0 scanned, no hit. 1 hits. 2 usage error, git failure, not a repository, or nothing scanned.
 
 Nothing scanned: "0 added text lines" means numstat column 1 is ``0`` or ``-`` for every file. A
@@ -55,16 +53,20 @@ numbers are the file's; ``secret-file`` is decided by a file's own name and such
 read; ``.patch`` and ``.diff`` files are read after the diff prefix (``+``, ``-`` or a space is
 dropped), so removed lines are scanned too; symlinks (given or found) are not followed and are
 counted; a file that cannot be read, or is over 64 MiB, is reported by path, counted, and makes the
-exit 2 unless there are findings (exit 1); so is a directory that cannot be listed.
-``--files`` excludes a revision; ``--`` ends options;
-the summary says ``lines`` and adds the symlink and unreadable counts. The gate is not changed.
+exit 2 unless there are findings (exit 1); so is a directory that cannot be listed. Files are opened
+with ``O_NOFOLLOW`` and checked on the descriptor, so a link swapped in after the walk is refused,
+and the read is capped even when a file's size is reported as 0 (``/proc``). ``--files`` excludes a
+revision; ``--`` ends options; the summary says ``lines`` and adds the symlink and unreadable
+counts. The gate is not changed.
 
 Accepted gaps (second line of defence: GitGuardian on the pull request): multi-line assignments,
 implicit concatenation, values with whitespace (so ``"Bearer <value>"``), comparisons against a
 literal (``==``, ``===``), a value placed before its name, diceware passphrases, a value on another
-line than its name, a line that starts with ``-NAME = "..."`` in a plain file (not a patch),
-command-line flag forms (``--api-key="<value>"``, ``--password=<value>``), vendor prefixes this
-repository does not use. Standard library only.
+line than its name, vendor prefixes this repository does not use. Flag forms still missed: short
+flags (``-p<value>``, ``-p "<value>"``); a flag and its value in separate quoted tokens
+(``["--password", "<value>"]``, YAML ``args:`` lists); one YAML line ``args: --password=<value>``
+(the key ``args`` takes it); fused env names such as ``PGPASSWORD=<value>`` (whole-word rule);
+quoted values in ``.md`` files; a value in escaped quotes inside a string. Standard library only.
 """
 
 from __future__ import annotations
@@ -111,11 +113,17 @@ STRING_RES = {
     "'": re.compile(r"'([^'\\]*(?:\\.[^'\\]*)*)'"),
     "`": re.compile(r"`([^`\\]*(?:\\.[^`\\]*)*)`"),
 }
-NAME = r"(?<![\w.\-])(\w[\w.\-]*)"
+# A name starts at a word boundary. A ``-``/``--`` prefix (``-NAME = ...``, ``--api-key=...``) is
+# dropped when it begins the token (after whitespace, a quote, ``(``, ``[`` or ``,``).
+NAME = r"""(?<![\w.\-])(?:(?<![^\s"'`(\[,])--?)?(\w[\w.\-]*)"""
 ASSIGN_RE = re.compile(NAME + r"""["'`]?\]?\s*(?::=|=|:)\s*[A-Za-z]{0,2}(?=["'`])""")
 TYPED_RE = re.compile(NAME + r"""\s*:\s*[\w.\[\], |]{1,40}=\s*[A-Za-z]{0,2}(?=["'`])""")
 SETENV_RE = re.compile(
     r"""\b(?:setenv|getenv|get)\(\s*(["'`])([^"'`]{1,64})\1\s*,\s*[A-Za-z]{0,2}(?=["'`])"""
+)
+FLAG_RE = re.compile(r"""(?<![^\s"'`(\[,])--(\w[\w.\-]*)\s+(?=["'`])""")
+FLAG_UNQUOTED_RE = re.compile(
+    r"""(?<![^\s"'`(\[,])--(\w[\w.\-]*)\s+([^\s"'`#,;\-][^\s"'`#,;]{19,})"""
 )
 UNQUOTED_RE = re.compile(NAME + r"""\s*[:=]\s*([^\s"'`#,;]{20,})""")
 DOCKER_RE = re.compile(r"^\s*(?:ENV|ARG)\s+([A-Za-z_]\w*)\s+(\S{20,})", re.IGNORECASE)
@@ -178,12 +186,14 @@ class Result:
     binary: int = 0
     symlinks: int = 0
     unreadable: list[str] = field(default_factory=list)
+    unlistable: list[str] = field(default_factory=list)
     whole_files: bool = False
 
     def summary(self) -> str:
         what = "lines" if self.whole_files else "added lines"
         extra = (
-            f", {self.symlinks} symlinks skipped, {len(self.unreadable)} unreadable"
+            f", {self.symlinks} symlinks skipped, "
+            f"{len(self.unreadable) + len(self.unlistable)} unreadable"
             if self.whole_files
             else ""
         )
@@ -280,7 +290,7 @@ def _assigned(text: str, config: bool, md: bool, docker: bool) -> Iterator[tuple
     """Yield ``(canonical word, rule)`` for each assignment form holding a candidate literal."""
     seen: set[int] = set()
     if not md:
-        forms = [ASSIGN_RE, SETENV_RE] + ([TYPED_RE] if ":" in text else [])
+        forms = [ASSIGN_RE, SETENV_RE, FLAG_RE] + ([TYPED_RE] if ":" in text else [])
         for form in forms:
             for m in form.finditer(text):
                 word = secret_word(m.group(2) if form is SETENV_RE else m.group(1))
@@ -291,6 +301,10 @@ def _assigned(text: str, config: bool, md: bool, docker: bool) -> Iterator[tuple
                         seen.add(pos)
                         yield word, "entropy"
     if config or md:
+        for m in FLAG_UNQUOTED_RE.finditer(text):
+            word = secret_word(m.group(1))
+            if word and is_candidate(m.group(2)):
+                yield word, "unquoted"
         for m in UNQUOTED_RE.finditer(text):
             word = secret_word(m.group(1))
             if word and is_candidate(m.group(2)):
@@ -441,7 +455,7 @@ def _walk(root: str, result: Result) -> Iterator[str]:
     elif os.path.isdir(root):
 
         def unlistable(error: OSError) -> None:  # os.walk would skip the directory silently
-            result.unreadable.append(quote_path(os.path.normpath(str(error.filename or root))))
+            result.unlistable.append(quote_path(os.path.normpath(str(error.filename or root))))
 
         for dirpath, dirnames, filenames in os.walk(root, onerror=unlistable, followlinks=False):
             dirnames[:] = sorted(d for d in dirnames if d != ".git")
@@ -458,13 +472,28 @@ def _walk(root: str, result: Result) -> Iterator[str]:
         raise RuntimeError("a given path does not exist")
 
 
+def _read_capped(path: str) -> bytes:
+    """Read a regular file through one descriptor; refuse a symlink, a special file, > 64 MiB."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)  # O_NOFOLLOW: a link swapped in after the walk raises
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_FILE_BYTES:
+            raise OSError("not a regular file, or too large")
+        chunks, total = [], 0
+        while block := os.read(fd, 1 << 20):  # bounded even when st_size lies (/proc files)
+            total += len(block)
+            if total > MAX_FILE_BYTES:
+                raise OSError("too large")
+            chunks.append(block)
+    finally:
+        os.close(fd)
+    return b"".join(chunks)
+
+
 def _file_lines(path: str) -> list[tuple[int, str]] | None:
     """Numbered lines of a text file, or None for a binary one. OSError if unreadable or huge."""
-    info = os.stat(path)
-    if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_FILE_BYTES:
-        raise OSError("not a regular file, or too large")
-    with open(path, "rb") as handle:
-        data = handle.read()
+    data = _read_capped(path)
     if b"\x00" in data[:BINARY_PROBE]:
         return None
     rows = data.split(b"\n")
@@ -568,6 +597,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     for path in result.unreadable:
         print(f"{path}: unreadable or too large", file=sys.stderr)
+    for path in result.unlistable:
+        print(f"{path}: cannot be listed", file=sys.stderr)
     for hit in result.hits:
         print(hit.render())
     for hit in result.allowed:
@@ -576,7 +607,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if result.hits:
         print(f"secret-scan: {len(result.hits)} finding(s); see the docstring.", file=sys.stderr)
         return 1
-    if result.unreadable:
+    if result.unreadable or result.unlistable:
         print("secret-scan: some files could not be read; refusing to pass.", file=sys.stderr)
         return 2
     if result.lines == 0 and not allow_empty:

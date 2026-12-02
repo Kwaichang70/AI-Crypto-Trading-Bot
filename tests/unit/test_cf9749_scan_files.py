@@ -27,7 +27,8 @@ from tests.unit.test_fihyg01_secret_literals import (
 )
 
 
-def run(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+def run(cwd: Path, *args: str, timeout: float = 10.0) -> subprocess.CompletedProcess[str]:
+    """Run the scanner; ``subprocess.run`` kills the child when ``timeout`` expires (no orphan)."""
     env = {"PATH": os.environ["PATH"], "HOME": str(cwd), "GIT_CONFIG_GLOBAL": os.devnull}
     return subprocess.run(  # noqa: S603
         [sys.executable, "-I", str(SCRIPT), *args],
@@ -36,6 +37,7 @@ def run(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
         capture_output=True,
         text=True,
         check=False,
+        timeout=timeout,
     )
 
 
@@ -112,14 +114,15 @@ def test_cf9749_patch_files_are_read_after_the_prefix_and_removed_lines_too(
     ]
 
 
-def test_cf9749_a_dash_prefix_hides_a_name_in_a_plain_file_but_not_in_a_patch(
+def test_cf9749_a_dash_prefixed_name_is_found_in_a_plain_file_and_in_a_patch(
     tmp_path: Path,
 ) -> None:
-    line = f'-API_KEY = "{rand()}"\n'
+    line = f'-API_KEY = "{rand()}"\n'  # CF-97-66: the dash no longer hides the name
     write(tmp_path, "plain.txt", line)
     write(tmp_path, "same.patch", line)
     assert hit_lines(run(tmp_path, "--files", "plain.txt", "same.patch")) == [
-        "same.patch:1: KEY [entropy]"
+        "plain.txt:1: KEY [entropy]",
+        "same.patch:1: KEY [entropy]",
     ]
 
 
@@ -238,7 +241,7 @@ def test_cf9749_a_fifo_is_unreadable(tmp_path: Path) -> None:
     if not hasattr(os, "mkfifo"):
         pytest.skip("no fifo")
     os.mkfifo(tmp_path / "pipe")
-    done = run(tmp_path, "--files", "pipe")
+    done = run(tmp_path, "--files", "pipe", timeout=5)  # a blocking open fails here, in 5 s
     assert done.returncode == 2 and "pipe: unreadable or too large" in done.stderr
 
 
@@ -270,7 +273,7 @@ def test_cf9749_r2_an_unlistable_directory_exits_2_and_is_named(
     _deny_scandir(monkeypatch, "locked")
     code, out, err = _main(capsys, "--files", str(tmp_path))
     assert (code, out) == (2, "")
-    assert f"{tmp_path / 'locked'}: unreadable or too large" in err
+    assert f"{tmp_path / 'locked'}: cannot be listed" in err
     assert "1 unreadable" in err and "scanned 1 lines in 1 files" in err
 
 
@@ -282,7 +285,7 @@ def test_cf9749_r2_a_finding_elsewhere_gives_exit_1_and_the_directory_is_still_l
     _deny_scandir(monkeypatch, "locked")
     code, out, err = _main(capsys, "--files", str(tmp_path))
     assert (code, out) == (1, f"{tmp_path / 'hit.py'}:1: KEY [entropy]\n")
-    assert f"{tmp_path / 'locked'}: unreadable or too large" in err
+    assert f"{tmp_path / 'locked'}: cannot be listed" in err
 
 
 def test_cf9749_r2_an_unlistable_root_and_a_nested_directory(
@@ -294,7 +297,7 @@ def test_cf9749_r2_an_unlistable_root_and_a_nested_directory(
     monkeypatch.undo()
     _deny_scandir(monkeypatch, "b")
     code, _out, err = _main(capsys, "--files", str(tmp_path / "root"))
-    assert code == 2 and f"{tmp_path / 'root' / 'a' / 'b'}: unreadable or too large" in err
+    assert code == 2 and f"{tmp_path / 'root' / 'a' / 'b'}: cannot be listed" in err
 
 
 def test_cf9749_r2_an_unlistable_directory_name_is_quoted(
@@ -313,20 +316,16 @@ def test_cf9749_r2_a_file_that_vanishes_or_cannot_be_opened_is_unreadable(
     write(tmp_path, "a.py", "x = 1\n")
     write(tmp_path, "gone.py", "x = 1\n")
     write(tmp_path, "deny.py", "x = 1\n")
-    real_stat, real_open = os.stat, open
+    real_open = os.open
 
-    def stat(path: object, *a: object, **k: object) -> object:
+    def opener(path: object, *a: object, **k: object) -> int:
         if Path(str(path)).name == "gone.py":
             raise FileNotFoundError(2, "vanished", str(path))
-        return real_stat(path, *a, **k)  # type: ignore[call-overload]
+        if Path(str(path)).name == "deny.py":
+            raise PermissionError(13, "denied", str(path))
+        return real_open(path, *a, **k)  # type: ignore[call-overload,no-any-return]
 
-    def opener(file: object, *a: object, **k: object) -> object:
-        if Path(str(file)).name == "deny.py":
-            raise PermissionError(13, "denied", str(file))
-        return real_open(file, *a, **k)  # type: ignore[call-overload]
-
-    monkeypatch.setattr(os, "stat", stat)
-    monkeypatch.setattr("builtins.open", opener)
+    monkeypatch.setattr(os, "open", opener)
     code, out, err = _main(capsys, "--files", str(tmp_path))
     monkeypatch.undo()
     assert (code, out) == (2, "")
@@ -340,32 +339,17 @@ def test_cf9749_r2_a_read_error_is_unreadable_too(
 ) -> None:
     write(tmp_path, "a.py", "x = 1\n")
 
-    class Broken:
-        def __enter__(self) -> Broken:
-            return self
+    def broken(_fd: int, _n: int) -> bytes:
+        raise OSError(5, "I/O error")
 
-        def __exit__(self, *_a: object) -> None:
-            return None
-
-        def read(self) -> bytes:
-            raise OSError(5, "I/O error")
-
-    monkeypatch.setattr("builtins.open", lambda *_a, **_k: Broken())
+    monkeypatch.setattr(os, "read", broken)
     code, _out, err = _main(capsys, "--files", str(tmp_path / "a.py"))
     monkeypatch.undo()
     assert code == 2 and "a.py: unreadable or too large" in err
 
 
-def test_cf9749_r2_the_docstring_lists_the_new_gaps_and_the_unlistable_rule() -> None:
-    flat = " ".join(scan.__doc__.split())
-    for phrase in (
-        "a directory that cannot be listed",
-        '``-NAME = "..."`` in a plain file',
-        "command-line flag forms",
-        "--api-key",
-        "--password",
-    ):
-        assert phrase in flat
+def test_cf9749_r2_the_docstring_states_the_unlistable_rule() -> None:
+    assert "a directory that cannot be listed" in " ".join(scan.__doc__.split())
 
 
 # ---------------------------------------------------------------------------
