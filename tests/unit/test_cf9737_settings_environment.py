@@ -140,10 +140,10 @@ def test_compose_namespaces_the_host_variable() -> None:
     lines = (ROOT / "infra" / "docker-compose.yml").read_text().splitlines()
     env_lines = [ln.strip() for ln in lines if ln.strip().startswith("ENVIRONMENT:")]
     assert len(env_lines) == 1
-    assert "${TRADING_ENVIRONMENT:-development}" in env_lines[0]
+    assert "${TRADING_ENVIRONMENT:-production}" in env_lines[0]  # R4: the flip (37-D)
     assert "${ENVIRONMENT" not in "\n".join(lines)
-    # inert: this patch does not change the auth default
-    assert "REQUIRE_API_AUTH:    ${REQUIRE_API_AUTH:-false}" in "\n".join(lines)
+    # R4: auth is on unless the host says otherwise (the 37-A text pinned the old default)
+    assert "REQUIRE_API_AUTH:    ${REQUIRE_API_AUTH:-true}" in "\n".join(lines)
 
 
 # -- CR-37A-01: main.py pins (no lifespan, no Postgres) -------------------------

@@ -116,11 +116,12 @@ class TestComposeVariables:
         args = services["ui"]["build"]["args"]
         assert not [name for name in args if "API_KEY" in name], sorted(args)
 
-    def test_release_2_changes_no_auth_default(self, services: dict[str, Any]) -> None:
-        # 37-D (the flip) edits these two assertions on purpose.
+    def test_release_4_flips_the_auth_defaults(self, services: dict[str, Any]) -> None:
+        # R2 pinned the old defaults; 37-D (R4, the flip) changed both on purpose. The full
+        # set of R4 pins is in test_cf9737_r4_flip.py.
         env = services["api"]["environment"]
-        assert env["REQUIRE_API_AUTH"] == "${REQUIRE_API_AUTH:-false}"
-        assert env["ENVIRONMENT"] == "${TRADING_ENVIRONMENT:-development}"
+        assert env["REQUIRE_API_AUTH"] == "${REQUIRE_API_AUTH:-true}"
+        assert env["ENVIRONMENT"] == "${TRADING_ENVIRONMENT:-production}"
 
 
 class TestNoKeyInTheImageOrTheBrowser:

@@ -164,6 +164,7 @@ Compare `.env` on the server against `.env.example` from the deployed tree. Requ
 | **`GRAFANA_PASSWORD`** (grafana) | **New requirement (CF-97-34).** It had the default `admin`; now an unset or empty value makes Compose refuse to load the whole file, so every `$DC` command fails. Add it to `.env` with the stdin helper **before** the new compose file reaches the host; right after updating the files and **before** any `down`/`up`/`stop`, run `$DC config --quiet` and require exit code 0 (section 3.4); only then deploy. An existing Grafana volume keeps its old password: `docs/runbooks/grafana-admin-password.md`. |
 | **`API_KEY`** (ui) | **New requirement (CF-97-37, release R2).** The raw key the ui server sends as `X-API-Key`: at least 32 random bytes, generated only by the stdin helper in `docs/runbooks/api-key-auth-switch.md`, never typed or pasted; its SHA-256 must equal `API_KEY_HASH` and it must differ from `ADMIN_API_KEY`. Runtime variable only. Unset or empty, Compose refuses every command, so it must be in `.env` **before** the new compose file reaches the host. |
 | **`API_KEY_HASH`** (api) | **New requirement (CF-97-37, release R2).** The SHA-256 hex of `API_KEY`, written by the same helper (it was optional with an empty default). It has no effect while `REQUIRE_API_AUTH` is false except for the shadow check. Same ordering rule: in `.env` **before** the new compose file reaches the host. |
+| `TRADING_ENVIRONMENT`, `REQUIRE_API_AUTH` | **Defaults flipped with 37-D(a) (CF-97-37, release R4).** Unset now means `production` and `true`, on **any** deploy of that tree or a later one. Both lines must be written explicitly before the sync: see the STOP item below. An open API needs both lines at their development values (`TRADING_ENVIRONMENT` `development` or `test`, `REQUIRE_API_AUTH` `false`) and exists for local development only. |
 
 - [ ] `NEXTAUTH_URL` is exactly the public origin, `https://<FQDN>`. The UI admin proxy's same-origin guard checks it first; a wrong value gives 403 to clients that do not send `Sec-Fetch-Site` (DC-10).
 - [ ] `ENABLE_LIVE_TRADING` is `false` or unset (compose default `false`).
@@ -171,6 +172,24 @@ Compare `.env` on the server against `.env.example` from the deployed tree. Requ
 - [ ] **`DEBUG=false`.** Verified behaviour: compose does **not** pass `DEBUG` to the api container and the api has no `env_file`, so the container runs with the code default (`debug: bool = False`, `apps/api/config.py`). A `DEBUG=` line in `.env` therefore has no effect on the container. Confirm the effective state in section 5.3. Do not add a `DEBUG` entry in this deploy (pinning `DEBUG: "false"` in compose is tracked as CF-DOC-01). `.env.example` documents `DEBUG=false`; keep `.env` consistent with it.
 - [ ] Optional settings above (`MAX_REQUEST_BODY_BYTES` and the two idempotency settings) need no action; they are not passed through compose and the defaults apply.
 - [ ] Release 2 only: `LIVE_EXIT_CHECK_INTERVAL_S` is optional and is passed through compose (section 10.2). Its value is checked in section 10.5, step P-4.
+
+- [ ] **STOP: write both environment lines explicitly before syncing any tree from 37-D(a) onward (CF-97-37, release R4).** The compose defaults changed with that commit (`TRADING_ENVIRONMENT` unset now means `production`, `REQUIRE_API_AUTH` unset now means `true`). They take effect on **any** deploy of that tree or a later one, not only on the R4 flip. A host `.env` without the two lines silently becomes production with auth on, with no V-9737-07 or V-9737-12 gate and no D12 announcement. A host `.env` with only `REQUIRE_API_AUTH=false` makes the api refuse to start, which is an outage. Before the sync in 3.4, with the old compose file still on the host, write both lines. If this window is **not** the R4 flip, write the values a host runs today:
+  ```bash
+  printf '%s\n' development | env_set TRADING_ENVIRONMENT
+  printf '%s\n' false | env_set REQUIRE_API_AUTH
+  ```
+  If this window **is** the R4 flip, use the values and checks of `docs/runbooks/api-key-auth-switch.md` Part 2, section 8.3 (`production` and `true`). Then count the lines; both must print `1`:
+  ```bash
+  grep -c '^TRADING_ENVIRONMENT=' "$DEPLOY_DIR/.env"      # must print 1
+  grep -c '^REQUIRE_API_AUTH=' "$DEPLOY_DIR/.env"         # must print 1
+  ```
+  Any other count: **STOP** and report it. After the sync in 3.4 and **before any `up`**, check first that the deploying shell holds no stale override (compose takes the shell environment over `.env`), then that compose renders both values you intend, in one filter:
+  ```bash
+  printenv ENVIRONMENT TRADING_ENVIRONMENT REQUIRE_API_AUTH | wc -l      # expected 0
+  $DC config --format json | jq -r '.services.api.environment | [.ENVIRONMENT, .REQUIRE_API_AUTH] | @tsv'
+  ```
+  The `printenv` line must print `0`. The second line prints the environment, a tab, then the auth value: outside the R4 flip it must print "development, tab, false"; in the R4 flip "production, tab, true". Anything else: **STOP**. **Skipped, and `environment=production refused` in `$DC logs api`:** write both lines now, then `$DC up -d api` (D12: live runs come back `orphaned`, so use the fallback page 4.4 or 4.6 of `docs/runbooks/dashboard-cannot-stop-a-run.md` for them).
+  **R3 deploy rule:** the R3 deploy ships the last commit before 37-D(a) (preferred, because it does not mix releases), or a later tree only after both lines above were written as `development` and `false`.
 
 ### 3.4 Stage the new tree and validate config (no restart yet)
 
@@ -236,6 +255,10 @@ Compare `.env` on the server against `.env.example` from the deployed tree. Requ
   - Exit `1`: every `INVALID` live run needs a documented plan (fix the config, or protective resume then `DELETE ...?flatten=true`). Every invalid paper run will be marked `error` at boot; record that you accept this.
   - Exit `2`: NO-GO.
 
+### 3.7 CF-97-37 (API key auth): the R4 defaults
+
+From 37-D(a) the compose defaults are `TRADING_ENVIRONMENT` `production` and `REQUIRE_API_AUTH` `true`. They apply to any deploy of that tree or a later one, so the STOP item in section 3.3 (write both `.env` lines explicitly, check the rendered value) comes before every sync of such a tree. The R4 flip procedure, its preconditions and its rollback are in `docs/runbooks/api-key-auth-switch.md` Part 2.
+
 ---
 
 ## 4. Deploy
@@ -274,6 +297,8 @@ Order: migrations to **019** first, then api and ui together, then Caddy. The en
   Expected: `017`, `018`, `019` applied in order, then `019 (head)`. Each migration sets `lock_timeout = '5s'`; if it fires the transaction rolls back and the command fails. Clear the blocker and repeat. Never raise the timeout.
 
 ### 4.4 Start api and ui together, then Caddy
+
+**Any tree from 37-D(a) onward:** do the STOP item of section 3.3 of this runbook first (write both `.env` lines explicitly, check the rendered values).
 
 - [ ] One command for both application images (never the api ahead of the ui: a new api with the old ui returns 428 on every create and promote):
   ```bash
@@ -771,6 +796,8 @@ Do these in order. P-1 to P-3 and P-8 to P-10 are the Release 2 additions; P-5 t
 - [ ] **P-10 Deploy-day note (G-LIVE L-5).** Paper runs restarted by this deploy read their daily-risk hints from the last persisted equity rows. If older code resumed a paper run earlier in the same UTC day, its rows for today may be stale, which can leave a fail-closed BUY latch until 00:00 UTC (exits are not affected). The effect expires at the first 00:00 UTC after this deploy. Deploying shortly after 00:00 UTC avoids it. Record the deploy time in UTC.
 
 ### 10.6 Deploy (code-only, the api container alone)
+
+**Any tree from 37-D(a) onward:** do the STOP item of section 3.3 of this runbook first (write both `.env` lines explicitly, check the rendered values).
 
 - [ ] **D-1 Announce** the changes in section 10.8 (as in 4.1).
 - [ ] **D-2 Re-check** immediately before stopping: the section 3.1 live-run query returns `(0 rows)`, and `$DC exec -T api printenv ENABLE_LIVE_TRADING` prints `false` or nothing (section 4.1a). Then read the flag in `.env` (NO-GO 7). The container check proves the old api; this line proves the value the new api will start with:
@@ -1379,6 +1406,8 @@ Do these in order. P3-3 must come before any build.
 - [ ] **P3-7 NaN equity rows and `LIVE_EXIT_CHECK_INTERVAL_S` (NO-GO 11 and 12).** Run P-9 unchanged (expected `0`): the api restart resumes paper runs, and a NaN `peak_equity_hint` makes that resume raise. Run the validation block of P-4 unchanged (an invalid value stops the api at start, after the old api is already stopped); no new decision is needed, because Release 3 does not touch the setting.
 
 ### 11.6 Deploy
+
+**Any tree from 37-D(a) onward:** do the STOP item of section 3.3 of this runbook first (write both `.env` lines explicitly, check the rendered values).
 
 - [ ] **D3-1 Announce** the changes in section 11.8 (as in 4.1).
 - [ ] **D3-2 Re-check** immediately before stopping: the section 3.1 live-run query returns `(0 rows)`, `$DC exec -T api printenv ENABLE_LIVE_TRADING` prints `false` or nothing (4.1a), and the `.env` live-flag block of 10.6 D-2 prints `OK` (NO-GO 7). Record `curl -fsS -H @<(hdrs api) https://<FQDN>/api/v1/emergency/kill-switch` (expected `"latched": false`). Confirm once more that the schema is `019 (head)` with the first command of 11.3 (NO-GO 14).

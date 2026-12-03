@@ -157,7 +157,12 @@ services:
       API_HOST:          ${API_HOST:-0.0.0.0}
       API_PORT:          ${API_PORT:-8000}
       LOG_LEVEL:         ${LOG_LEVEL:-info}
-      ENVIRONMENT:       ${TRADING_ENVIRONMENT:-development}
+      # CF-97-37 R4: production unless the host sets TRADING_ENVIRONMENT. The api then refuses to
+      # start unless auth is on with an API_KEY_HASH that is not on the weak-key denylist
+      # (Settings._validate_production_posture).
+      # Local development: set TRADING_ENVIRONMENT=development together with REQUIRE_API_AUTH=false
+      # in .env (both, explicitly; see .env.example). There is no compose-level dev default.
+      ENVIRONMENT:       ${TRADING_ENVIRONMENT:-production}
       # -- Trading safety gates --
       ENABLE_LIVE_TRADING:        ${ENABLE_LIVE_TRADING:-false}
       EXCHANGE_ID:                ${EXCHANGE_ID:-binance}
@@ -170,9 +175,12 @@ services:
       # -- CORS --
       ALLOWED_ORIGINS:     ${ALLOWED_ORIGINS:-http://localhost:3000}
       # -- Authentication --
-      REQUIRE_API_AUTH:    ${REQUIRE_API_AUTH:-false}
-      # CF-97-37 R2: required (SHA-256 of the ui's API_KEY) so the shadow check can run;
-      # it has no effect while REQUIRE_API_AUTH is false.
+      # CF-97-37 R4: on unless the host says otherwise. An open API needs REQUIRE_API_AUTH=false
+      # AND TRADING_ENVIRONMENT=development in .env; with only one of them the api either
+      # refuses to start (production) or keeps auth on.
+      REQUIRE_API_AUTH:    ${REQUIRE_API_AUTH:-true}
+      # CF-97-37 R2: required (SHA-256 of the ui's API_KEY); with auth on it is the key check,
+      # with auth off it only feeds the shadow check.
       API_KEY_HASH:        ${API_KEY_HASH:?API_KEY_HASH must be set in .env (SHA-256 hex of API_KEY)}
       # -- Admin operations (WP1.7b, C21): validated via hmac.compare_digest
       # in apps/api/deps.py:require_admin. Must equal ui's
