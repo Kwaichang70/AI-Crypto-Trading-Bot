@@ -56,8 +56,8 @@ hdrs() {  # usage: curl ... -H @<(hdrs api admin)   (always inline; never store 
 }
 # Each call empties "$OUT" first, gives up after 90 s, and prints ONLY the HTTP status code (`000` when nothing
 # answered); the body is in "$OUT" (read it with jq as shown below).
-call_api()   { local m=$1 p=$2; shift 2; : >"$OUT"; curl -s --max-time 90 -o "$OUT" -w '%{http_code}\n' -X "$m" -H @<(hdrs api) "$@" "$API_BASE$p"; }
-call_admin() { local m=$1 p=$2; shift 2; : >"$OUT"; curl -s --max-time 90 -o "$OUT" -w '%{http_code}\n' -X "$m" -H @<(hdrs admin) "$@" "$API_BASE$p"; }
+call_api()   { local m=$1 p=$2; shift 2; : >"$OUT"; curl -q -s --max-time 90 -o "$OUT" -w '%{http_code}\n' -X "$m" -H @<(hdrs api) "$@" "$API_BASE$p"; }
+call_admin() { local m=$1 p=$2; shift 2; : >"$OUT"; curl -q -s --max-time 90 -o "$OUT" -w '%{http_code}\n' -X "$m" -H @<(hdrs admin) "$@" "$API_BASE$p"; }
 ```
 
 Then load the two keys. First remove any value of the same name that an earlier session may have exported (an exported key would reach curl's environment on every call), then take them from your password manager into the prompt:

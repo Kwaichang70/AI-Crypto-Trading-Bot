@@ -30,7 +30,8 @@ _CURL_FORBIDDEN = [
     "--stderr -", "-u u:p", "-x http://p/", "-L", "-d @-", "--data @f", "--json @f", "--verb",
     "--max 5", "--silen", "--path-as-i", "-T f", "-F a=@f", "-O", "-J", "-:", "--url https://x/",
     "--max-time x", "-m 5x", "-X 'GET --foo'", "-X 'a b' -X $(id)",
-    "https://second.invalid/", "-H \"$(cat k)\"",
+    "https://second.invalid/", "-H \"$(cat k)\"", "-q", "-sq", "-H @<(hdrs api)",
+    "-H @<(cat /etc/hosts)", "-H @<(hdrs api; cat x)", "-H @<(hdrs other)", "-H @PROCSUB",
 ]  # fmt: skip
 _WGET_FORBIDDEN = [
     "-d", "--debug", "-S", "-qS", "--server-response", "-O -", "-qO -", "--output-document=-",
@@ -48,6 +49,11 @@ _ALLOWED = [
     "$DC exec -T caddy wget -q -O /dev/null 'http://ui/'; echo \"rc=$?\"",
     "wget --quiet --output-document=/dev/null http://ui/",
     "wget -qO /dev/null http://ui/",
+    "curl -s -o /dev/null -w '%{http_code}\\n' https://h/ | cat",
+    "CURL -s -o /dev/null -w '%{http_code}\\n' https://h/",
+    "curl --silent --output /dev/null --write-out '%{http_code}' https://h/",
+    "curl -q -s -o /dev/null -w '%{http_code}\\n' -H @<(hdrs api) https://h/",
+    "curl -q -o /dev/null -w '%{http_code}\\n' -H @<(hdrs api admin live) https://h/",
 ]  # fmt: skip
 
 
@@ -83,6 +89,10 @@ def test_an_allowed_command_passes(line: str) -> None:
         "curl -s -o /dev/null -w '%{http_code}\\n' https://h/ --",
         "curl -s -o -o /dev/null -w '%{http_code}\\n' https://h/",
         "curl -s -o /dev/null -w '%{http_code}\\n' https://h/ --libcurl",
+        "curl -s -o /dev/null -w '%{http_code}\\n' https://h/ -H 'a`b' -v",  # quoted backtick
+        "curl -q -s -o /dev/null -w '%{http_code}\\n' -H @<(cat /etc/hosts) https://h/",
+        "curl -q -s -o /dev/null -w '%{http_code}\\n' -H @<(hdrs other) https://h/",
+        "curl -q -s -o /dev/null -w '%{http_code}\\n' -H @PROCSUB https://h/",
         "curl -s -o /dev/null -w '%{http_code}\\n' https://h/ >",
         "curl -s -o /dev/null -w '%{http_code}\\n' https://h/ 'x",
         "curl -s -o /dev/null -w 'x' https://h/",
@@ -113,7 +123,7 @@ def _plant(text: str, needle: str, option: str) -> str:
 @pytest.mark.parametrize("option", _CURL_FORBIDDEN[:40])
 def test_each_option_planted_in_a_real_runbook_command_is_found(option: str) -> None:
     assert command_problems(_plant(_CADDY, "curl -s --path-as-is", option)) != []
-    page = _plant(_PAGE, "curl -s --max-time 90", option)
+    page = _plant(_PAGE, "curl -q -s --max-time 90", option)
     assert command_problems(page, curl_outputs=_OUT) != []
 
 
@@ -162,6 +172,8 @@ _FOUND = [
     f"curl -s {_NL}-o /dev/null {_NL}-w '%{{http_code}}\\n' {_NL}--libcurl - https://h/",
     f"curl -s -o /dev/null {_NL}-w '%{{http_code}}\\n' https://h/ {_NL}-i",
     f"$DC exec -T caddy wget -q -O /dev/null {_NL}-d 'http://ui/'",
+    "curl op@localhost:8000/x", "curl [::1]:8000/x", "curl ftp://h/", "curl file:///x",
+    "curl {h,i}/x", "curl op@host/x",
 ]  # fmt: skip
 
 
@@ -173,5 +185,18 @@ def test_a_scheme_less_or_continued_command_is_checked_as_one_command(line: str)
 def test_a_continued_allowed_command_or_call_line_passes_and_an_offender_fails() -> None:
     line = f"curl -s -o /dev/null {_NL}-w '%{{http_code}}\\n' {_NL}https://h/"
     assert command_problems(line) == []
+    assert command_problems(line.replace("\n", "\r\n")) == []  # CRLF files
     assert call_problems(f"call_api GET /x {_NL}-H 'A: b'") == []
     assert call_problems(f"call_api GET /x {_NL}-H 'A: b' {_NL}--libcurl -") != []
+
+
+@pytest.mark.parametrize(
+    "extra",
+    ["-o out", "-w x", "-w '%{http_code}'", "-o /dev/null", "https://evil.invalid/", "> out",
+     "2>&1", '-H "X-API-Key: $API_KEY"', '-d "$ADMIN_KEY"', "-H @<(cat /etc/hosts)",
+     "-H @<(hdrs api)"],
+)  # fmt: skip
+def test_a_call_line_cannot_carry_a_url_an_output_a_key_or_a_foreign_header_file(
+    extra: str,
+) -> None:
+    assert call_problems(f"call_api GET /x {extra}") != []

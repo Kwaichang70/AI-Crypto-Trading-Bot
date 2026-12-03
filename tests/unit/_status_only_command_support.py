@@ -15,13 +15,17 @@ from __future__ import annotations
 import re
 import shlex
 
-# A command: the tool word, then an option, quote, variable, URL or host[:port]/path (not prose).
+# A command: the tool word, then an option, quote, variable, bracket or brace, a URL of any scheme,
+# or user@host[:port]/path (not prose).
 COMMAND = re.compile(
-    r"\b(curl|wget)\s+(?=-|['\"$\\]|https?://|[\w.-]+(?::\d+)?/|[\w.-]+:\d+)", re.IGNORECASE
+    r"\b(curl|wget)\s+(?=[-'\"$\\\[{]|\w+://|[\w.@-]+(?::\d+)?/|[\w.@-]+:\d+)", re.IGNORECASE
 )
-CONTINUATION = re.compile(r"\\\n\s*")  # joined before the line loop
+CONTINUATION = re.compile(r"\\\r?\n\s*")  # joined before the line loop (LF or CRLF files)
 ANY_TOOL = re.compile(r"\b(?:curl|wget)\b", re.IGNORECASE)
-PROCSUB = re.compile(r"<\([^()]*\)")  # `-H @<(hdrs api)`: the helper's header file
+# `-H @<(hdrs api)`: the helper's header file. Only this process substitution is understood; the
+# placeholder holds a NUL so that a literal word in a runbook cannot pass for it.
+PROCSUB = re.compile(r"<\(hdrs (?:api|admin)(?: (?:api|admin|live))*\)")
+HDRS = "\x00hdrs"
 WRITE_OUT_VARIABLE = re.compile(r"%[a-z_]*\{(?:[^}]*\})?")  # %{x}, %header{x}, %output{x}
 ALLOWED_WRITE_OUT = {"%{http_code}", "%{size_download}"}
 # A key in the command line itself (opt-in): a literal header or an expanded key variable.
@@ -37,25 +41,26 @@ WGET_OPTIONS = {"-q": None, "--quiet": None, "-O": "O", "--output-document": "O"
 _VALUE_OK = {
     "X": re.compile(r"[A-Z]+|\$\{?\w+\}?"),
     "m": re.compile(r"\d+"),
-    "H": re.compile(r"[^@].*|@PROCSUB"),
+    "H": re.compile(r"[^@].*|@\x00hdrs"),
     "d": re.compile(r"[^@].*"),
     "O": re.compile(r"/dev/null"),
 }
 _STOP = {";", "|", "||", "&", "&&", ")"}
 
 
-def _tokens(text: str) -> tuple[list[str], list[str]]:
-    """The tokens of the command that starts the text; it ends at a separator or a backtick."""
-    lex = shlex.shlex(PROCSUB.sub("PROCSUB", text), posix=True, punctuation_chars=True)
+def _tokens(text: str, span: bool = False) -> tuple[list[str], list[str]]:
+    """The tokens of the command that starts the text; it ends at a separator, or at a backtick
+    when the command sits inside a markdown code span (``span``); a quoted backtick is literal."""
+    lex = shlex.shlex(PROCSUB.sub(HDRS, text), posix=True, punctuation_chars=True)
     lex.whitespace_split = True
     tokens: list[str] = []
     problems: list[str] = []
     try:
         for tok in lex:
-            head = tok.split("`")[0]
+            head = tok.split("`")[0] if span else tok
             if tok in _STOP:
                 break
-            if head != tok:  # the end of an inline code span
+            if head != tok:  # the end of the code span
                 tokens += [head] if head else []
                 break
             tokens.append(tok)
@@ -73,6 +78,8 @@ def option_problems(
     seen: dict[str, list[str]] = {}
     urls: list[str] = []
     wget = table is WGET_OPTIONS
+    if not wget and HDRS in "".join(tokens) and tokens[:1] != ["-q"]:
+        problems.append("a key-bearing curl needs -q as its first argument (no curlrc)")
     problems += [f"command substitution in {t!r}" for t in tokens if "$(" in t]
     i = 0
     while i < len(tokens):
@@ -82,6 +89,10 @@ def option_problems(
             continue
         if not tok.startswith("-") or tok == "-":
             urls.append(tok)
+            continue
+        if tok == "-q" and not wget:  # ignores curlrc, but only as the very first argument
+            if i != 1:
+                problems.append("-q is only effective as the first argument")
             continue
         name, eq, value = tok.partition("=") if wget and tok.startswith("--") else (tok, "", "")
         # A short cluster is one flag per letter; an option with a value ends it (`-so -`).
@@ -115,6 +126,9 @@ def option_problems(
                 bad = ok is not None and not ok.fullmatch(value)
             if bad:
                 problems.append(f"value {value!r} not allowed for -{kind}")
+    if not command:  # the helper supplies the URL, the output and the -w
+        problems += [f"-{k} not allowed on a call line" for k in ("o", "w") if k in seen]
+        problems += [f"a URL or redirect on a call line: {u}" for u in urls]
     if command:
         key = "O" if wget else "o"
         if len(seen.get(key, [])) != 1:
@@ -144,7 +158,7 @@ def command_problems(
         if len(ANY_TOOL.findall(ln)) != 1:
             problems.append(f"exactly one curl/wget per line: {ln.strip()}")
         curl = match.group(1).lower() == "curl"
-        tokens, found = _tokens(ln[match.start() :])
+        tokens, found = _tokens(ln[match.start() :], ln[: match.start()].count("`") % 2 == 1)
         found += option_problems(
             tokens[1:], CURL_OPTIONS if curl else WGET_OPTIONS, outputs, command=True
         )
@@ -162,5 +176,6 @@ def call_problems(text: str) -> list[str]:
         if re.match(r"call_(?:api|admin)\s", ln):
             tokens, found = _tokens(ln)
             found += option_problems(tokens[3:], CURL_OPTIONS, set(), command=False)
+            found += ["a key in the command line"] * bool(KEY_LITERAL.search(ln))
             problems += [f"{p}: {ln.strip()}" for p in found]
     return problems

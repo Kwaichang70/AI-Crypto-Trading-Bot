@@ -125,7 +125,7 @@ Prove the key pair at the API with one keyed request, then read the counter (Pro
 
 ```bash
 API_KEY=$(grep -E '^API_KEY=' "$DEPLOY_DIR/.env" | tail -n1 | cut -d= -f2- | tr -d "\r\"'")
-curl -s -o /dev/null -w '%{http_code}\n' -H @<(hdrs api) https://<host>/api/v1/runs
+curl -q -s -o /dev/null -w '%{http_code}\n' -H @<(hdrs api) https://<host>/api/v1/runs
 unset API_KEY
 curl -s 'http://127.0.0.1:9090/api/v1/query?query=api_auth_shadow_total'
 $DC logs --since 10m api 2>&1 | grep -c -E '"reason": ?"reject"'
@@ -303,7 +303,7 @@ $DC logs --since 10m api 2>&1 | grep -c 'api.auth_disabled'                 # ex
 curl -s -o /dev/null -w '%{http_code}\n' https://<host>/api/v1/runs        # no key: expected 401
 unset API_KEY ADMIN_KEY
 API_KEY=$(grep -E '^API_KEY=' "$DEPLOY_DIR/.env" | tail -n1 | cut -d= -f2- | tr -d "\r\"'")
-curl -s -o /dev/null -w '%{http_code}\n' -H @<(hdrs api) https://<host>/api/v1/runs   # with the key: expected 200
+curl -q -s -o /dev/null -w '%{http_code}\n' -H @<(hdrs api) https://<host>/api/v1/runs   # with the key: expected 200
 ```
 
 Then list the runs and read the kill switch again, as in 8.1 (with the helpers of `dashboard-cannot-stop-a-run.md`, section 3, and the key loaded above). Paper runs that were `running` before the flip are `running` again, none is unexpectedly `orphaned`, and the kill-switch status is what it was before:

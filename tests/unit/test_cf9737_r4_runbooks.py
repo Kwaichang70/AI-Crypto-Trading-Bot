@@ -81,7 +81,7 @@ def test_every_bash_block_parses(which: str, tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 _HELPER = (
-    'call_{n}() {pad}{{ local m=$1 p=$2; shift 2; : >"$OUT"; curl -s --max-time 90 '
+    'call_{n}() {pad}{{ local m=$1 p=$2; shift 2; : >"$OUT"; curl -q -s --max-time 90 '
     '-o "$OUT" -w \'%{{http_code}}\\n\' -X "$m" -H @<(hdrs {h}) "$@" "$API_BASE$p"; }}'
 )
 _HELPERS = [
@@ -162,7 +162,9 @@ _PAGE_PLANTED = r"""
 -X "$m" -H @<(hdrs admin) ==> -X "$m" -H 'x-admin-key: abc' -H @<(hdrs admin)
 --max-time 90 -o "$OUT" -w '%{http_code}\n' -X "$m" -H @<(hdrs admin) ==> --max-time 90 -c - -o "$OUT" -w '%{http_code}\n' -X "$m" -H @<(hdrs admin)
 -X "$m" -H @<(hdrs api) "$@" ==> -k -X "$m" -H @<(hdrs api) "$@"
-shift 2; : >"$OUT"; curl -s --max-time 90 -o "$OUT" ==> shift 2; curl -s -o "$OUT"
+shift 2; : >"$OUT"; curl -q -s --max-time 90 -o "$OUT" ==> shift 2; curl -q -s -o "$OUT"
+curl -q -s --max-time 90 -o "$OUT" -w '%{http_code}\n' -X "$m" -H @<(hdrs api) ==> curl -s -q --max-time 90 -o "$OUT" -w '%{http_code}\n' -X "$m" -H @<(hdrs api)
+curl -q -s --max-time 90 -o "$OUT" -w '%{http_code}\n' -X "$m" -H @<(hdrs admin) ==> curl -s --max-time 90 -o "$OUT" -w '%{http_code}\n' -X "$m" -H @<(hdrs admin)
 jq -r '.status' "$OUT" ==> jq -r 'tostring' "$OUT"
 jq -r -c '.detail.code? // .detail' "$OUT" ==> jq -r '.detail.code // .detail' "$OUT"
 unset API_KEY ADMIN_KEY<NL>read -rs ==> read -rs
@@ -349,6 +351,8 @@ def _part2_problems(part: str) -> list[str]:
             ok_status = "-o /dev/null -w '%{http_code}\n'" in ln.replace("\\n", "\n")
             ok_status = ok_status and not re.search(r"\s-[A-Za-z]*[ivDOk]|--insecure", ln)
             ok_query = "127.0.0.1:9090" in ln and "| jq -r '" in ln and not _KEY_VAR.search(ln)
+            if "hdrs" in ln and "curl -q " not in ln:  # CF-97-87: no curlrc on a key-bearing call
+                problems.append(f"key-bearing curl without -q first: {ln.strip()}")
             if not (ok_status or ok_query) or _KEY_VAR.search(ln):
                 problems.append(f"curl line: {ln.strip()}")
         if "| env_set " in ln and not re.match(
@@ -421,6 +425,11 @@ jq -R -r 'fromjson? | "\(.path) \(.method)"'
 """  # noqa: E501
 
 
+def test_every_key_bearing_curl_of_the_switch_page_starts_with_q() -> None:
+    lines = [ln for ln in _read(_SWITCH).splitlines() if "curl " in ln and "hdrs" in ln]
+    assert len(lines) == 2 and all("curl -q -s " in ln for ln in lines)  # Part 1 and Part 2
+
+
 class TestPart2:
     @pytest.fixture(scope="class")
     def part(self) -> str:
@@ -434,6 +443,8 @@ class TestPart2:
         "planted",
         [
             "curl -s https://<host>/api/v1/runs",
+            "curl -s -o /dev/null -w '%{http_code}\\n' -H @<(hdrs api) https://<host>/api/v1/runs",
+            "curl -s -q -o /dev/null -w '%{http_code}\\n' -H @<(hdrs api) https://h/api/v1/runs",
             "curl -sk -o /dev/null -w '%{http_code}\\n' https://<host>/api/v1/runs",
             "curl -s -o /dev/null -w '%{http_code}\\n' -H \"X-API-Key: $API_KEY\" https://h/",
             "printf '%s\\n' \"$API_KEY\" | env_set TRADING_ENVIRONMENT",
