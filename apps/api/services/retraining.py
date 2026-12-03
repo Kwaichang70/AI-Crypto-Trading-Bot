@@ -241,6 +241,11 @@ class RetrainingService:
             # until its pipeline ends, even if this loop is cancelled meanwhile.
             try:
                 lease = admission.try_acquire("ml_retrain")
+            except admission.KillSwitchRefused:  # CF-97-32: no new research while the switch is on
+                self._log.info(
+                    "admission.skipped_kill_switch", kind="ml_retrain", code="kill_switch_active"
+                )
+                return
             except admission.AdmissionRefused:
                 self._log.info("admission.skipped_busy", symbol=symbol, timeframe=timeframe)
                 return

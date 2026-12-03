@@ -21,6 +21,7 @@ from sqlalchemy import event
 from sqlalchemy.engine.interfaces import DBAPIConnection
 from sqlalchemy.pool import ConnectionPoolEntry, Pool, PoolProxiedConnection
 
+from api.services import kill_switch
 from common.logging import exc_log_fields
 from common.metrics import metrics
 
@@ -42,6 +43,17 @@ class AdmissionRefused(HTTPException):
 
     def __init__(self) -> None:
         super().__init__(429, {"code": "admission_busy"}, {"Retry-After": str(RETRY_AFTER_S)})
+
+
+class KillSwitchRefused(AdmissionRefused):
+    """409 ``{"code": "kill_switch_active"}``: no new research while the global kill switch is on.
+
+    Same code and status as the paper/live create refusal (CF-97-32).  A subclass, so every
+    ``except AdmissionRefused`` site (backtest create, auto-retrain) handles it unchanged.
+    """
+
+    def __init__(self) -> None:
+        HTTPException.__init__(self, 409, {"code": "kill_switch_active"})
 
 
 class Lease:
@@ -147,6 +159,7 @@ def _install_pool_timing() -> None:
 def try_acquire(kind: Kind) -> Lease:
     """Take the slot or raise ``AdmissionRefused``; synchronous (no await between test and set)."""
     global _held
+    _refuse_if_kill_switch(kind)
     if _held is not None and _held.open and not _leaked():
         _refuse(kind)
     if _held is not None:  # a closed lease left in the slot: inconsistent, fail closed
@@ -165,6 +178,19 @@ def _refuse(kind: Kind) -> NoReturn:
     metrics.increment("admission_refused_total", labels={"code": "admission_busy", "kind": kind})
     _log.warning("admission.refused", kind=kind)
     raise AdmissionRefused
+
+
+def _refuse_if_kill_switch(kind: Kind) -> None:
+    """CF-97-32: refuse (409) before any slot is taken; a job already running is not touched.
+
+    ``is_active`` is fail-closed: it is also true while the latch state is not yet loaded.
+    """
+    if kill_switch.is_active():
+        metrics.increment(
+            "admission_refused_total", labels={"code": "kill_switch_active", "kind": kind}
+        )
+        _log.warning("admission.refused_kill_switch", kind=kind)
+        raise KillSwitchRefused
 
 
 def _reset_for_tests() -> None:
