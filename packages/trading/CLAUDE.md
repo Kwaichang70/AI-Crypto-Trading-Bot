@@ -395,6 +395,13 @@ Core trading engine containing the heart of the system.
   it `start_too_early`; `ceil((end - start) / tf) * symbols` above `MAX_BACKTEST_BARS` (500 000) or an
   overflowing end `range_too_large` (`check_backtest_request_bounds`, `api/services/cost_profiles.py`).
   Paper/live carry no symbol cap (WP23-P4-SEC-06, carry-forward).
+- Per-server size limit (CF-97-32, UQ-97-7; same two endpoints, checked after the bounds above, so those
+  codes keep priority): `ceil((end - start) / tf) * symbols` above `Settings.job_max_bar_symbols` (env
+  `JOB_MAX_BAR_SYMBOLS`, default 50 000, range 1 to 500 000) is 422 `{"code": "job_too_large",
+  "max_bar_symbols": N}` before any idempotency claim, fetch or slot (`api/services/research_size.py`). 50 000
+  is the CF-26-84 T2 limit next to a live run; 100 000 only as an explicit per-host override on a host
+  without a live run, recorded in the deploy log. The fixed 500 000 ceiling stays above it. The ML gate
+  (`bars` at most 10 000) and retrain (1 000 bars) are already below it and are not checked.
 - See `reports/vp2-wp2.3/synthesis-spec.md` and `Documentation/WP2.3-register.md`.
 
 ### WP2.5 (metric sampling: `trading/equity_sampling.py`, `trading/metrics.py`)

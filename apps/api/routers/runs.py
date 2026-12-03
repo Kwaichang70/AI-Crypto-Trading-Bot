@@ -88,6 +88,7 @@ from api.services.cost_profiles import (
     requested_bar_window,
     stamp_cost_config,
 )
+from api.services.research_size import check_job_size
 from api.services.run_orchestrator import (
     _IncrementalFlushState,
     _LEARNING_INSTANCES,
@@ -937,6 +938,13 @@ async def create_run(
         # WP2.3 P0 SEC-02: fixed 422 codes for an oversized / pre-genesis / too-wide
         # history request, BEFORE the idempotency claim and any bar fetch.
         check_backtest_request_bounds(
+            start=body.backtest_start,
+            end=body.backtest_end,
+            timeframe=TimeFrame(str(body.timeframe)),
+            n_symbols=len(body.symbols),
+        )
+        check_job_size(  # CF-97-32 (UQ-97-7): the configured per-server cap, same place
+            kind="backtest",
             start=body.backtest_start,
             end=body.backtest_end,
             timeframe=TimeFrame(str(body.timeframe)),

@@ -41,6 +41,7 @@ from api.services.cost_profiles import (
     requested_bar_window,
     stamp_cost_config,
 )
+from api.services.research_size import check_job_size
 from common.types import TimeFrame
 from data.bar_alignment import BarAlignmentError
 from api.routers import runs as _runs_router  # module import: tests patch ``runs._window_now``
@@ -484,6 +485,13 @@ async def run_optimization(
     # WP2.3 P0 SEC-02: fixed 422 codes for an oversized / pre-genesis / too-wide history
     # request, before the (real) exchange round trips of the fetch below.
     check_backtest_request_bounds(
+        start=body.backtest_start,
+        end=body.backtest_end,
+        timeframe=timeframe,
+        n_symbols=len(body.symbols),
+    )
+    check_job_size(  # CF-97-32 (UQ-97-7): the configured per-server cap, same place
+        kind="optimize",
         start=body.backtest_start,
         end=body.backtest_end,
         timeframe=timeframe,

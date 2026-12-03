@@ -534,6 +534,22 @@ class Settings(BaseSettings):
         ),
     )
 
+    # CF-97-32 (UQ-97-7): a per-server size cap for backtest and optimize requests, in
+    # bar-symbols (ceil((end - start) / timeframe) * symbols), the unit of the CF-26-84
+    # operator rule.  The code ceiling MAX_BACKTEST_BARS (500k) stays the hard bound.
+    job_max_bar_symbols: int = Field(
+        default=50_000,
+        ge=1,
+        le=500_000,
+        description=(
+            "Largest backtest or optimize request, in bar-symbols, this server accepts; a larger "
+            "one is refused with 422 job_too_large before any fetch.  Default 50000 is the "
+            "CF-26-84 T2 limit next to a live run; 100000 is allowed only as an explicit "
+            "per-host override on a host without a live run.  Cannot exceed the fixed 500000 "
+            "ceiling."
+        ),
+    )
+
     # ------------------------------------------------------------------
     # Paper->Live Promotion Gate (Sprint 50 Cycle 5)
     # ------------------------------------------------------------------
