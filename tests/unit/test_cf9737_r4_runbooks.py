@@ -20,7 +20,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from tests.unit._status_only_command_support import command_problems
+from tests.unit._status_only_command_support import call_problems, command_problems
 
 _ROOT = Path(__file__).resolve().parents[2]
 _PAGE = _ROOT / "docs" / "runbooks" / "dashboard-cannot-stop-a-run.md"
@@ -126,13 +126,12 @@ _OPEN_ADVICE = re.compile(
 
 def _page_problems(text: str) -> list[str]:
     problems = command_problems(text, curl_outputs=('-o "$OUT"',), forbid_key_literals=True)
+    problems += call_problems(text)
     curls = [ln.strip() for ln in text.splitlines() if "curl -" in ln and ln.startswith("call_")]
     if curls != _HELPERS:
         problems.append("the two helper lines must be exactly the reviewed ones")
     if [ln for ln in text.splitlines() if "curl -" in ln and not ln.startswith("call_")]:
         problems.append("a curl outside the two helpers")
-    if re.search(r"curl[^\n]*(?:\s-[A-Za-z]*k[A-Za-z]*(?![\w-])|--insecure)", text):
-        problems.append("curl -k / --insecure")
     if _OPEN_ADVICE.search(text):
         problems.append("the page must never advise opening the API (R-37D-48)")
     jq = {ln.strip() for ln in text.splitlines() if ln.startswith("jq ")}
