@@ -35,6 +35,7 @@ _CADDYFILE = _ROOT / "infra" / "Caddyfile"
 _DOCKERFILE_UI = _ROOT / "infra" / "Dockerfile.ui"
 _ENV_EXAMPLE = _ROOT / ".env.example"
 _RUNBOOK = _ROOT / "docs" / "runbooks" / "api-key-auth-switch.md"
+_PART2_HEADING = "# API key auth switch (CF-97-37): Part 2"
 
 _REQUIRED = r"^\$\{{{name}:\?[^}}\s][^}}]*\}}$"
 _LOGGING = {"driver": "json-file", "options": {"max-size": "50m", "max-file": "5"}}
@@ -256,7 +257,9 @@ class TestEnvExample:
 class TestRunbook:
     @pytest.fixture(scope="class")
     def note(self) -> str:
-        return _RUNBOOK.read_text(encoding="utf-8")
+        # Part 1 (the historical R2 procedure) only; Part 2 is pinned in test_cf9737_r4_runbooks.
+        text = _RUNBOOK.read_text(encoding="utf-8")
+        return text[: text.index(_PART2_HEADING)]
 
     @pytest.fixture(scope="class")
     def flat(self, note: str) -> str:

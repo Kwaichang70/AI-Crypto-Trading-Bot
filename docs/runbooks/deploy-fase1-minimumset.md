@@ -255,9 +255,19 @@ Compare `.env` on the server against `.env.example` from the deployed tree. Requ
   - Exit `1`: every `INVALID` live run needs a documented plan (fix the config, or protective resume then `DELETE ...?flatten=true`). Every invalid paper run will be marked `error` at boot; record that you accept this.
   - Exit `2`: NO-GO.
 
-### 3.7 CF-97-37 (API key auth): the R4 defaults
+### 3.7 CF-97-37 (API key auth): the five releases
 
-From 37-D(a) the compose defaults are `TRADING_ENVIRONMENT` `production` and `REQUIRE_API_AUTH` `true`. They apply to any deploy of that tree or a later one, so the STOP item in section 3.3 (write both `.env` lines explicitly, check the rendered value) comes before every sync of such a tree. The R4 flip procedure, its preconditions and its rollback are in `docs/runbooks/api-key-auth-switch.md` Part 2.
+Each release is its own deploy window, and D12 (deploy only with no live positions) applies to every one that restarts the api or replaces the stop path. The compose defaults changed with 37-D(a) (`TRADING_ENVIRONMENT` `production`, `REQUIRE_API_AUTH` `true`) and apply to **any** deploy of that tree or a later one, so the STOP item in section 3.3 (write both `.env` lines explicitly, check the rendered value) comes before every sync of such a tree. Details and commands: `docs/runbooks/api-key-auth-switch.md` (Part 1 is the historical R2 procedure; the R4 flip is Part 2).
+
+| Release | Patch (commit) | What it changes | Before you deploy it |
+|---|---|---|---|
+| R0 | 37-S (`ef34c54`) | sign-in allow-list, re-checked on every session read | D12 |
+| R1 | 37-A (`7a1ec73`) | `Settings.environment`, the production validator, the shadow check | D12 |
+| R2 | 37-C1 (`98eaf9e`) | `API_KEY` required on the ui, `API_KEY_HASH` on the api, log rotation, the `/bff/*` Caddy block | the variables in `.env` before the compose file arrives (`api-key-auth-switch.md`, Part 1) |
+| R3 | 37-B (`ee0d959`) and later production commits | the dashboard calls the API only through the BFF. **R3 deploys the last commit before 37-D(a).** Before the deploy, run `git diff --name-only f51ebf7..<R3 commit> -- apps packages infra` and record its output in the deploy log; every listed file is R3 content (`f51ebf7`, CF-97-43, is the baseline). As of `e62f5ae`, the production changes since R2 are 37-B `ee0d959`, 37-C2 `2e27a77`, CF-97-40-B `42d497c`, CF-97-43 `f51ebf7`, CF-97-45 and -50 `61f79ef`, CF-97-53 `3b40ca0`, CF-97-60 and -61 `e62f5ae`; everything else since `f51ebf7` touches tests, scripts, docs and Caddyfile comments only. A tree at or after 37-D(a) is R4 posture unless both `.env` lines are written explicitly (the STOP item in section 3.3) | D12; V-9737-03, V-9737-05, V-9737-16, the stop-under-load measurement, the fallback test on a paper run, `npm audit signatures` |
+| **R4** | 37-D (the flip) | **`REQUIRE_API_AUTH` defaults to `true` and `TRADING_ENVIRONMENT` to `production`; the api refuses to start unless the production posture holds; the ui image uses an exact Node tag** | **D12 (the api restarts and orphans live runs); V-9737-07; V-9737-12 (G1 to G3); both keys held outside the server; the fallback test (`docs/runbooks/dashboard-cannot-stop-a-run.md`, section 6) passed on a paper run. Record the Node image digest at deploy (`api-key-auth-switch.md`, Part 2, section 8.4)** |
+
+R4 procedure, checks and rollback: `api-key-auth-switch.md`, Part 2 (sections 6 to 11). Rolling R4 back re-opens the API to any device that can reach it, and it is not a tool for a live incident. If the dashboard cannot stop a run, use `docs/runbooks/dashboard-cannot-stop-a-run.md`. Merging the patch that contains R4 deploys nothing; the flip happens only when an operator runs Part 2 on the server.
 
 ---
 

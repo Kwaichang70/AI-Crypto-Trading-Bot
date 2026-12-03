@@ -28,6 +28,9 @@ from pathlib import Path
 
 import pytest
 
+from tests.unit._status_only_command_support import COMMAND as _COMMAND
+from tests.unit._status_only_command_support import command_problems as _command_problems
+
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _CADDYFILE = _REPO_ROOT / "infra" / "Caddyfile"
 _RUNBOOK = _REPO_ROOT / "docs" / "runbooks" / "caddy-metrics-block.md"
@@ -171,46 +174,6 @@ def _scan_ui(app: Path) -> list[str]:
     for config in configs:
         findings += _usage_findings(config.name, config.read_text(encoding="utf-8"), is_config=True)
     return findings
-
-
-_COMMAND = re.compile(r"\b(curl|wget) -", re.IGNORECASE)
-_ANY_TOOL = re.compile(r"\b(?:curl|wget)\b", re.IGNORECASE)
-# A short-flag cluster is `-` + letters (`-s`, `-sv`, `-sD`); long options start with `--`.
-_CURL_FORBIDDEN = re.compile(
-    r"(?<!\S)(?:-(?!-)[A-Za-z]*[ivDO][A-Za-z]*(?![\w-])"  # -i -v -D -O alone or in a cluster
-    r"|-(?!-)[A-Za-z]*o\s*-(?:\s|$)"  # -o - and -so -
-    r"|--(?:include|verbose|trace\S*|dump-header|output)(?![\w-])"
-    r"|-w\s*@)"  # format read from a file or stdin
-)
-_WGET_FORBIDDEN = re.compile(
-    r"(?<!\S)(?:-(?!-)[A-Za-z]*S[A-Za-z]*(?![\w-])"  # -S alone or in a cluster
-    r"|-(?!-)[A-Za-z]*O\s*-(?:\s|$)"  # -O - and -qO -
-    r"|--server-response(?![\w-])|--output-document[= ]-)"
-)
-_WRITE_OUT_VARIABLE = re.compile(r"%[a-z_]*\{(?:[^}]*\})?")  # %{x}, %header{x}, %output{x}
-_ALLOWED_WRITE_OUT = {"%{http_code}", "%{size_download}"}
-
-
-def _command_problems(text: str) -> list[str]:
-    """Every `curl -`/`wget -` line (fenced, indented or inside an inline span) must print only a
-    status code: one tool per line, output to /dev/null, no header or body options."""
-    problems: list[str] = []
-    for ln in text.splitlines():
-        match = _COMMAND.search(ln)
-        if not match:
-            continue
-        if len(_ANY_TOOL.findall(ln)) != 1:
-            problems.append(f"exactly one curl/wget per line: {ln.strip()}")
-        if match.group(1).lower() == "curl":
-            required, forbidden = ("-o /dev/null", "-w '%{http_code}"), _CURL_FORBIDDEN
-            extra = [v for v in _WRITE_OUT_VARIABLE.findall(ln) if v not in _ALLOWED_WRITE_OUT]
-            problems += [f"-w variable {v!r} not allowed: {ln.strip()}" for v in extra]
-        else:
-            required, forbidden = ("-O /dev/null",), _WGET_FORBIDDEN
-        problems += [f"missing {r!r}: {ln.strip()}" for r in required if r not in ln]
-        if forbidden.search(ln):
-            problems.append(f"forbidden option: {ln.strip()}")
-    return problems
 
 
 @pytest.fixture(scope="module")
