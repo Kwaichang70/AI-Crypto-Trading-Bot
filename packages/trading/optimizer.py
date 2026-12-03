@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import itertools
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -84,6 +85,15 @@ SUPPORTED_METRICS: frozenset[str] = frozenset({
 })
 
 DEFAULT_MAX_COMBINATIONS: int = 500
+
+#: Closed outcome of an optimisation stopped between two combinations (CF-97-76).
+ABORTED_KILL_SWITCH: str = "aborted_kill_switch"
+
+
+class OptimizationAborted(Exception):
+    """The run was stopped between two combinations; nothing partial is ever returned."""
+
+    code: str = ABORTED_KILL_SWITCH
 
 
 @dataclass(frozen=True)
@@ -180,6 +190,11 @@ class ParameterOptimizer:
         data, in either direction.  Every combination and walk-forward fold then shares
         the SAME immutable selected source, and the inner runners skip coverage.  The
         consumed fields are the strategy CLASS's ``consumes_mtf_signals``.
+    stop_when :
+        CF-97-76: polled once before each combination (right after the loop's yield to the
+        event loop).  When it returns true the run raises ``OptimizationAborted`` instead
+        of returning: no partial result is built, ranked or returned.  ``None`` (scripts,
+        tests) never stops.  The API passes ``kill_switch.is_active``, which is fail-closed.
     """
 
     def __init__(
@@ -200,6 +215,7 @@ class ParameterOptimizer:
         enable_circuit_breaker: bool = BACKTEST_CIRCUIT_BREAKER_DEFAULT,
         alignment_tolerance: AlignmentTolerance | None = None,
         mtf_signals: BacktestSignalSource | None = None,
+        stop_when: Callable[[], bool] | None = None,
     ) -> None:
         check_backtest_source(mtf_signals)  # CF-P1-01: type name only in the message
         if not param_grid:
@@ -242,6 +258,7 @@ class ParameterOptimizer:
         self._walk_forward_folds = walk_forward_folds
         self._walk_forward_train_fraction = walk_forward_train_fraction
         self._walk_forward_mode = walk_forward_mode
+        self._stop_when = stop_when
 
         # Pre-compute combinations and validate count
         self._param_names = list(param_grid.keys())
@@ -299,6 +316,17 @@ class ParameterOptimizer:
     def total_combinations(self) -> int:
         """Total number of parameter combinations to evaluate."""
         return len(self._combinations)
+
+    def _abort_if_requested(self, idx: int, completed: int) -> None:
+        """Raise ``OptimizationAborted`` before combination ``idx`` when ``stop_when`` says so."""
+        if self._stop_when is not None and self._stop_when():
+            self._log.warning(
+                "optimizer.aborted",
+                reason=ABORTED_KILL_SWITCH,
+                next_index=idx + 1,
+                completed=completed,
+            )
+            raise OptimizationAborted
 
     async def run(
         self,
@@ -505,6 +533,7 @@ class ParameterOptimizer:
 
         for idx, combo_values in enumerate(self._combinations):
             await asyncio.sleep(0)
+            self._abort_if_requested(idx, len(results))  # outside the try: never a failed combo
             combo_params = dict(zip(self._param_names, combo_values))
 
             self._log.debug(
@@ -598,6 +627,7 @@ class ParameterOptimizer:
 
         for idx, combo_values in enumerate(self._combinations):
             await asyncio.sleep(0)
+            self._abort_if_requested(idx, len(results))  # outside the try: never a failed combo
             combo_params = dict(zip(self._param_names, combo_values))
 
             try:

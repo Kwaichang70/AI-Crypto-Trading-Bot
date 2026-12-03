@@ -30,7 +30,7 @@ from sqlalchemy.orm import selectinload
 from api.db import get_db
 from api.db.models import OptimizationEntryORM, OptimizationRunORM
 from api.schemas import CostProfileSummary
-from api.services import admission
+from api.services import admission, kill_switch
 from api.services.cost_profiles import (
     bar_alignment_http_error,
     check_backtest_request_bounds,
@@ -55,7 +55,7 @@ from trading.exit_config import (
     policy_cost_model,
     validate_param_grid_exit_config,
 )
-from trading.optimizer import SUPPORTED_METRICS, ParameterOptimizer
+from trading.optimizer import SUPPORTED_METRICS, OptimizationAborted, ParameterOptimizer
 from trading.safety import BACKTEST_CIRCUIT_BREAKER_DEFAULT
 
 __all__ = ["router"]
@@ -529,6 +529,9 @@ async def run_optimization(
                 # WP2.1c (SY-21-13, GAP-05): every combination runs with the breaker;
                 # persisted below as ``run_metadata.engine_semantics``.  No API toggle.
                 enable_circuit_breaker=BACKTEST_CIRCUIT_BREAKER_DEFAULT,
+                # CF-97-76: stop between combinations once the kill switch is latched; the
+                # check is fail-closed (an unloaded latch state also stops the run).
+                stop_when=kill_switch.is_active,
             )
         except ExitConfigError as exc:
             # Defence in depth: ParameterOptimizer.__init__ also validates.
@@ -569,6 +572,14 @@ async def run_optimization(
                 error_type="BarAlignmentError",
             )
             raise bar_alignment_http_error(exc) from exc
+        except OptimizationAborted as exc:
+            # CF-97-76: nothing was added to the session (persistence happens only after a
+            # complete run), so no row exists; the lease is released by the ``finally`` below.
+            log.warning("optimize.aborted_kill_switch", code=exc.code)
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"code": exc.code},
+            ) from exc
 
         # Step 3: Build response entry list
         entries = [
