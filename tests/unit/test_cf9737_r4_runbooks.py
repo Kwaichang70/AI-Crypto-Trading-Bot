@@ -119,8 +119,10 @@ _KEY_OK = (
     re.compile(r"""^(api|admin)\)\s+\[ -n "\$\{(API|ADMIN)_KEY:-\}" \]\s+&&\s+printf 'X-"""),
     re.compile(r"""^history \| grep -c -F -f <\(printf '%s\\n' "\$(API|ADMIN)_KEY"\)$"""),
 )
+_SEP = r"[`'\"\s]*(?:=|to|as|is|:)?[`'\"\s]*"  # `=`, " to ", " as `" and the like
 _OPEN_ADVICE = re.compile(
-    r"REQUIRE_API_AUTH=false|env_set REQUIRE_API_AUTH|TRADING_ENVIRONMENT=dev"
+    rf"require_api_auth{_SEP}false|env_set REQUIRE_API_AUTH|trading_environment{_SEP}dev",
+    re.IGNORECASE,
 )
 
 
@@ -169,6 +171,9 @@ call_api GET "/runs/$RUN/positions" ==> call_api GET "/runs/$RUN/positions/"
 call_admin POST /emergency/kill-switch/clear -H ==> call_api POST /emergency/kill-switch/clear -H
 history | grep -c -F -f <(printf '%s\n' "$ADMIN_KEY") ==> echo "$ADMIN_KEY"
 1. If any call still works, press the kill switch (4.2) first. ==> 1. Set `REQUIRE_API_AUTH=false` and restart.
+1. If any call still works, press the kill switch (4.2) first. ==> 1. Put `require_api_auth=False` in .env.
+1. If any call still works, press the kill switch (4.2) first. ==> 1. Set `REQUIRE_API_AUTH` to `false`.
+1. If any call still works, press the kill switch (4.2) first. ==> 1. Use TRADING_ENVIRONMENT as `development`.
 """  # noqa: E501
 _PAGE_NEEDLES = r"""
 **Read fields only after a `200`.**
@@ -185,6 +190,7 @@ cf2401-live-context.md
 'name=-api-1$'
 buys minus sells
 can leave the ledger behind the exchange
+**Sell at most the smaller of the recorded quantity (step 2) and the fills-derived quantity**
 **Never sell more than that quantity or the free balance, and never use "Max".**
 sell at most that quantity, never more than the free balance
 | 403 | the admin key is wrong
@@ -322,6 +328,7 @@ echo "$v"
 echo "FAIL: no log"
 echo "$first"
 echo "FAIL: no log lines in 24 h"
+echo "FAIL: logs read failed"
 """
     )
 )
@@ -390,13 +397,17 @@ q 'increase(api_auth_shadow_total{result="reject"}[24h])'
 q 'increase(api_auth_shadow_total{result="missing"}[24h])'
 `reject` and `missing` are **unchanged**
 $DC logs --timestamps api
-echo "$first"<NL>out=$($DC logs --since 24h api 2>&1); [ -n "$out" ]
+first=$($DC logs --timestamps api 2>&1 | sed -n 1p | cut -c1-60) || { echo "FAIL: logs read failed"; exit 1; }
+echo "$first"<NL>out=$($DC logs --since 24h api 2>&1) || { echo "FAIL: logs read failed"; exit 1; }; [ -n "$out" ]
+jq -r '"\(.path) \(.method) \(.reason)"'
+v=$(curl -s -G 'http://127.0.0.1:9090/api/v1/query' --data-urlencode "query=$1" | jq -r '.data.result[].value[1]') && [ -n "$v" ] || { echo "FAIL: no answer for $1"; return 1; }
 grep -c 'auth.would_reject'
 sort | uniq -c
 **restart the 24 h window**
 ### 8.6 Post-flip watch (7 days)
 grouped by path and method
 grep -E 'auth\.(missing|invalid)_key'
+jq -R -r 'fromjson? | "\(.path) \(.method)"'
 """  # noqa: E501
 
 
@@ -472,6 +483,29 @@ $DC up -d --build api ui
         assert quiet.returncode == 0 and re.search(r"^0$", quiet.stdout, re.M)
         found = run(str(fake), "x | " + hit + "\n")
         assert found.returncode == 0 and "/a GET missing" in found.stdout
+        bad = tmp_path / "bad_dc"
+        bad.write_text("#!/bin/bash\nexit 1\n")
+        bad.chmod(0o755)
+        broken = run(str(bad), "")  # compose itself fails: an explicit FAIL, not a blank exit
+        assert broken.returncode != 0 and "FAIL" in broken.stdout
+
+    @needs_bash
+    @pytest.mark.skipif(shutil.which("jq") is None, reason="jq is not installed")
+    def test_the_g1_block_fails_on_an_empty_result(self, part: str, tmp_path: Path) -> None:
+        block = next(b for b in _fences(part) if "q() {" in b)
+        curl = tmp_path / "curl"
+        curl.write_text('#!/bin/bash\ncat "$FAKE_JSON"\n')
+        curl.chmod(0o755)
+        env = {"PATH": f"{tmp_path}:{os.environ['PATH']}", "FAKE_JSON": str(tmp_path / "j")}
+
+        def run(body: str) -> subprocess.CompletedProcess[str]:
+            (tmp_path / "j").write_text(body)
+            return _bash("-c", block, env=env, cwd=tmp_path)
+
+        empty = run('{"data":{"result":[]}}')  # no series: a blank line and exit 0 before the pin
+        assert empty.returncode != 0 and "FAIL: no answer" in empty.stdout
+        full = run('{"data":{"result":[{"value":[0,"7"]}]}}')
+        assert full.returncode == 0 and full.stdout.split() == ["7"] * 4
 
 
 class TestReleaseTable:
@@ -489,6 +523,7 @@ class TestReleaseTable:
 git diff --name-only f51ebf7..<R3 commit> -- apps packages infra
 record its output in the deploy log
 As of `e62f5ae`
+`.gitignore` and Caddyfile comments only
 the STOP item in section 3.3
 """
         r4_needles = r"""

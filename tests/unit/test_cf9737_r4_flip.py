@@ -433,7 +433,7 @@ class TestDeployStopItem:
 # 5. Every compose-up command that can deploy a tree carries the STOP pointer (R-37D-31)
 # ---------------------------------------------------------------------------
 
-_UP = re.compile(r"(?:docker[ -]compose|\$DC)\b[^\n]*\bup -")
+_UP = re.compile(r"(?:docker[ -]compose|\$DC)\b[^\n]*\bup\b")
 _POINTER = re.compile(r"STOP item[^\n]*section 3\.3")
 _HEADING = re.compile(r"#{1,6} ")
 # file | heading prefix | why a compose-up in that section is not a deploy of a new tree
@@ -453,6 +453,10 @@ deploy-fase1-minimumset.md | ### 11.10 Rollback note | rollback to the previous 
 smoke-roundtrip-mechanics-test.md | ### 2d. | same tree, applies a .env change
 smoke-roundtrip-mechanics-test.md | ### 4c. | same tree, applies a .env change
 smoke-roundtrip-mechanics-test.md | ### 4e. | same tree, applies a .env change
+api-key-auth-switch.md | ## 2. The hazard | Part 1 prose about when compose reads .env, no command
+grafana-admin-password.md | ## 1. What changed | prose about a behaviour change, no tree is deployed
+infra/CADDY-RUNBOOK.md | # Caddy Reverse Proxy | prose warning not to run it before STEP 0
+infra/CADDY-RUNBOOK.md | ## STEP 2a | prose: validate first; the STEP 3 pointer guards the deploy
 infra/CADDY-RUNBOOK.md | ## STEP 4 | rebuilds the ui after a .env edit, no tree is synced
 infra/CADDY-RUNBOOK.md | ## Rollback procedure | rollback of the deployed tree
 """
@@ -480,12 +484,6 @@ def _compose_up_problems(texts: dict[str, str]) -> list[str]:
             if not _POINTER.search(before) and not allowed:
                 problems.append(f"{name}: {heading[:50]!r}: {ln.strip()[:60]}")
     return problems
-
-
-def _runbook_texts() -> dict[str, str]:
-    names = sorted(p.relative_to(_ROOT).as_posix() for p in _ROOT.glob("docs/runbooks/*.md"))
-    names += sorted(p.relative_to(_ROOT).as_posix() for p in _ROOT.glob("infra/*.md"))
-    return {n: _read(_ROOT / n) for n in names}
 
 
 def _runbook_texts() -> dict[str, str]:
@@ -528,7 +526,6 @@ class TestComposeUpInventory:
 
     def test_a_new_unlisted_deploy_command_is_found(self) -> None:
         texts = _runbook_texts()
-        texts["docs/runbooks/new-deploy.md"] = (
-            "## 1. Deploy\n\n```bash\n$DC up -d --build api\n```\n"
-        )
-        assert _compose_up_problems(texts) != []
+        for command in ("$DC up -d --build api", "$DC up api ui", "docker compose up"):
+            texts["docs/runbooks/new-deploy.md"] = f"## 1. Deploy\n\n```bash\n{command}\n```\n"
+            assert _compose_up_problems(texts) != [], command

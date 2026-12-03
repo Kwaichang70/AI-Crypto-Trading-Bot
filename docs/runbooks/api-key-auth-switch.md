@@ -217,8 +217,8 @@ curl -s 'http://127.0.0.1:9090/api/v1/query?query=api_auth_shadow_total' | jq -r
 
 ```bash
 ( set -eo pipefail; : "${DC:?DC is not set}"
-first=$($DC logs --timestamps api 2>&1 | sed -n 1p | cut -c1-60); [ -n "$first" ] || { echo "FAIL: no log"; exit 1; }; echo "$first"
-out=$($DC logs --since 24h api 2>&1); [ -n "$out" ] || { echo "FAIL: no log lines in 24 h"; exit 1; }
+first=$($DC logs --timestamps api 2>&1 | sed -n 1p | cut -c1-60) || { echo "FAIL: logs read failed"; exit 1; }; [ -n "$first" ] || { echo "FAIL: no log"; exit 1; }; echo "$first"
+out=$($DC logs --since 24h api 2>&1) || { echo "FAIL: logs read failed"; exit 1; }; [ -n "$out" ] || { echo "FAIL: no log lines in 24 h"; exit 1; }
 printf '%s\n' "$out" | grep -c 'auth.would_reject' || true
 printf '%s\n' "$out" | grep 'auth.would_reject' | sed 's/^[^{]*//' | jq -r '"\(.path) \(.method) \(.reason)"' | sort | uniq -c || true )
 ```
