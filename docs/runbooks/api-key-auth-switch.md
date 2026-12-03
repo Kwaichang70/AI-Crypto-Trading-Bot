@@ -324,11 +324,12 @@ A failed check: roll back (Part 2, section 9, of this document) unless the cause
 
 ### 8.6 Post-flip watch (7 days)
 
-For 7 days after the flip, once a day, count the `401` answers the api gave in the last 24 h, grouped by path and method. Each one is logged as `auth.missing_key` or `auth.invalid_key` with its `path` and `method`; no key value is ever logged. Empty output of the log read is a FAIL, as in 7.1:
+For 7 days after the flip, once a day, count the `401` answers the api gave in the last 24 h, grouped by path and method. Each one is logged as `auth.missing_key` or `auth.invalid_key` with its `path` and `method`; no key value is ever logged. A failed or empty log read is a `FAIL`, as in 7.1, and a clean day prints `0` before the (then empty) grouped list:
 
 ```bash
 ( set -eo pipefail; : "${DC:?DC is not set}"
-out=$($DC logs --since 24h api 2>&1); [ -n "$out" ] || { echo "FAIL: no log lines in 24 h"; exit 1; }
+out=$($DC logs --since 24h api 2>&1) || { echo "FAIL: logs read failed"; exit 1; }; [ -n "$out" ] || { echo "FAIL: no log lines in 24 h"; exit 1; }
+printf '%s\n' "$out" | grep -cE 'auth\.(missing|invalid)_key' || true
 printf '%s\n' "$out" | grep -E 'auth\.(missing|invalid)_key' | sed 's/^[^{]*//' | jq -R -r 'fromjson? | "\(.path) \(.method)"' | sort | uniq -c || true )
 ```
 

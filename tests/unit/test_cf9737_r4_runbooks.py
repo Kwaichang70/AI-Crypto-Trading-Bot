@@ -119,9 +119,10 @@ _KEY_OK = (
     re.compile(r"""^(api|admin)\)\s+\[ -n "\$\{(API|ADMIN)_KEY:-\}" \]\s+&&\s+printf 'X-"""),
     re.compile(r"""^history \| grep -c -F -f <\(printf '%s\\n' "\$(API|ADMIN)_KEY"\)$"""),
 )
-_SEP = r"[`'\"\s]*(?:=|to|as|is|:)?[`'\"\s]*"  # `=`, " to ", " as `" and the like
+_SEP = r"[`'\"\s]*(?:back\s+)?(?:=|to|as|is|:)?[`'\"\s]*"  # `=`, " to ", " back to `" and the like
 _OPEN_ADVICE = re.compile(
-    rf"require_api_auth{_SEP}false|env_set REQUIRE_API_AUTH|trading_environment{_SEP}dev",
+    rf"require_api_auth{_SEP}(?:false|0|off|no|n)\b|env_set\s+REQUIRE_API_AUTH"
+    rf"|trading_environment{_SEP}(?:dev|test)",
     re.IGNORECASE,
 )
 
@@ -174,6 +175,12 @@ history | grep -c -F -f <(printf '%s\n' "$ADMIN_KEY") ==> echo "$ADMIN_KEY"
 1. If any call still works, press the kill switch (4.2) first. ==> 1. Put `require_api_auth=False` in .env.
 1. If any call still works, press the kill switch (4.2) first. ==> 1. Set `REQUIRE_API_AUTH` to `false`.
 1. If any call still works, press the kill switch (4.2) first. ==> 1. Use TRADING_ENVIRONMENT as `development`.
+1. If any call still works, press the kill switch (4.2) first. ==> 1. Set REQUIRE_API_AUTH=0 and restart.
+1. If any call still works, press the kill switch (4.2) first. ==> 1. Set `REQUIRE_API_AUTH=off`.
+1. If any call still works, press the kill switch (4.2) first. ==> 1. Set REQUIRE_API_AUTH=no.
+1. If any call still works, press the kill switch (4.2) first. ==> 1. Set `TRADING_ENVIRONMENT=test`.
+1. If any call still works, press the kill switch (4.2) first. ==> 1. Set REQUIRE_API_AUTH back to false.
+1. If any call still works, press the kill switch (4.2) first. ==> 1. Run `env_set  REQUIRE_API_AUTH`.
 """  # noqa: E501
 _PAGE_NEEDLES = r"""
 **Read fields only after a `200`.**
@@ -191,6 +198,7 @@ cf2401-live-context.md
 buys minus sells
 can leave the ledger behind the exchange
 **Sell at most the smaller of the recorded quantity (step 2) and the fills-derived quantity**
+this is why the fills-derived quantity can be smaller than the recorded one.
 **Never sell more than that quantity or the free balance, and never use "Max".**
 sell at most that quantity, never more than the free balance
 | 403 | the admin key is wrong
@@ -406,7 +414,9 @@ sort | uniq -c
 **restart the 24 h window**
 ### 8.6 Post-flip watch (7 days)
 grouped by path and method
+: "${DC:?DC is not set}"<NL>out=$($DC logs --since 24h api 2>&1) || { echo "FAIL: logs read failed"; exit 1; }
 grep -E 'auth\.(missing|invalid)_key'
+grep -cE 'auth\.(missing|invalid)_key' || true
 jq -R -r 'fromjson? | "\(.path) \(.method)"'
 """  # noqa: E501
 
@@ -488,6 +498,31 @@ $DC up -d --build api ui
         bad.chmod(0o755)
         broken = run(str(bad), "")  # compose itself fails: an explicit FAIL, not a blank exit
         assert broken.returncode != 0 and "FAIL" in broken.stdout
+
+    @needs_bash
+    @pytest.mark.skipif(shutil.which("jq") is None, reason="jq is not installed")
+    def test_the_86_watch_fails_loudly_and_counts_a_clean_day(
+        self, part: str, tmp_path: Path
+    ) -> None:
+        block = next(b for b in _fences(part) if "fromjson?" in b)
+        dc = tmp_path / "dc"
+        dc.write_text('#!/bin/bash\n[ -n "$FAKE_FAIL" ] && exit 1\ncat "$FAKE_LOG"\n')
+        dc.chmod(0o755)
+        log = tmp_path / "log"
+        env = {"PATH": os.environ["PATH"], "DC": str(dc), "FAKE_LOG": str(log)}
+
+        def run(body: str, **extra: str) -> subprocess.CompletedProcess[str]:
+            log.write_text(body)
+            return _bash("-c", block, env={**env, **extra}, cwd=tmp_path)
+
+        failed = run("x\n", FAKE_FAIL="1")  # compose fails: FAIL on stdout, never blank
+        assert failed.returncode == 1 and "FAIL: logs read failed" in failed.stdout
+        assert run("").returncode == 1  # an empty log is a FAIL too
+        clean = run("api | ok\n")
+        assert clean.returncode == 0 and clean.stdout.split() == ["0"]
+        hit = '{"event":"auth.missing_key","path":"/a","method":"GET"}'
+        found = run(f"api | {hit}\napi | {hit}\napi | not json auth.invalid_key\n")
+        assert found.returncode == 0 and found.stdout.split() == ["3", "2", "/a", "GET"]
 
     @needs_bash
     @pytest.mark.skipif(shutil.which("jq") is None, reason="jq is not installed")

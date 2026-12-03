@@ -453,7 +453,7 @@ deploy-fase1-minimumset.md | ### 11.10 Rollback note | rollback to the previous 
 smoke-roundtrip-mechanics-test.md | ### 2d. | same tree, applies a .env change
 smoke-roundtrip-mechanics-test.md | ### 4c. | same tree, applies a .env change
 smoke-roundtrip-mechanics-test.md | ### 4e. | same tree, applies a .env change
-api-key-auth-switch.md | ## 2. The hazard | Part 1 prose about when compose reads .env, no command
+api-key-auth-switch.md | ## 2. The hazard | prose, Part 1: when compose reads .env, no command
 grafana-admin-password.md | ## 1. What changed | prose about a behaviour change, no tree is deployed
 infra/CADDY-RUNBOOK.md | # Caddy Reverse Proxy | prose warning not to run it before STEP 0
 infra/CADDY-RUNBOOK.md | ## STEP 2a | prose: validate first; the STEP 3 pointer guards the deploy
@@ -480,7 +480,12 @@ def _compose_up_problems(texts: dict[str, str]) -> list[str]:
             if not _UP.search(ln):
                 continue
             before = "\n".join(lines[start : i + 1])
-            allowed = any(f == name and heading.startswith(h) for f, h in _ALLOW)
+            why = next(
+                (w for (f, h), w in _ALLOW.items() if f == name and heading.startswith(h)), ""
+            )
+            allowed = bool(why) and not (
+                fenced and why.startswith("prose")
+            )  # prose hides no command
             if not _POINTER.search(before) and not allowed:
                 problems.append(f"{name}: {heading[:50]!r}: {ln.strip()[:60]}")
     return problems
@@ -529,3 +534,22 @@ class TestComposeUpInventory:
         for command in ("$DC up -d --build api", "$DC up api ui", "docker compose up"):
             texts["docs/runbooks/new-deploy.md"] = f"## 1. Deploy\n\n```bash\n{command}\n```\n"
             assert _compose_up_problems(texts) != [], command
+
+    @pytest.mark.parametrize(
+        ("name", "heading"),
+        [
+            ("infra/CADDY-RUNBOOK.md", "## STEP 2a"),
+            ("infra/CADDY-RUNBOOK.md", "# Caddy Reverse Proxy"),
+            ("docs/runbooks/api-key-auth-switch.md", "## 2. The hazard"),
+            ("docs/runbooks/grafana-admin-password.md", "## 1. What changed"),
+        ],
+    )
+    def test_a_fenced_deploy_command_in_a_prose_section_is_found(
+        self, name: str, heading: str
+    ) -> None:
+        texts = _runbook_texts()
+        text = texts[name]
+        end = text.index("\n", text.index(heading)) + 1  # the allow-listed prose section
+        plant = "\n```bash\ndocker compose up -d --build api ui caddy\n```\n"
+        texts[name] = text[:end] + plant + text[end:]
+        assert _compose_up_problems(texts) != []
