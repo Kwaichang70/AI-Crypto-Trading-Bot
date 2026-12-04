@@ -217,8 +217,8 @@ curl -s 'http://127.0.0.1:9090/api/v1/query?query=api_auth_shadow_total' | jq -r
 
 ```bash
 ( set -eo pipefail; : "${DC:?DC is not set}"
-first=$($DC logs --timestamps api 2>&1 | sed -n 1p | cut -c1-60) || { echo "FAIL: logs read failed"; exit 1; }; [ -n "$first" ] || { echo "FAIL: no log"; exit 1; }; echo "$first"
-out=$($DC logs --since 24h api 2>&1) || { echo "FAIL: logs read failed"; exit 1; }; [ -n "$out" ] || { echo "FAIL: no log lines in 24 h"; exit 1; }
+first=$($DC logs --timestamps api | sed -n 1p | cut -c1-60) || { echo "FAIL: logs read failed"; exit 1; }; [ -n "$first" ] || { echo "FAIL: no log"; exit 1; }; echo "$first"
+out=$($DC logs --since 24h api) || { echo "FAIL: logs read failed"; exit 1; }; [ -n "$out" ] || { echo "FAIL: no log lines in 24 h"; exit 1; }
 printf '%s\n' "$out" | grep -c 'auth.would_reject' || true
 printf '%s\n' "$out" | grep 'auth.would_reject' | sed 's/^[^{]*//' | jq -r '"\(.path) \(.method) \(.reason)"' | sort | uniq -c || true )
 ```
@@ -324,16 +324,17 @@ A failed check: roll back (Part 2, section 9, of this document) unless the cause
 
 ### 8.6 Post-flip watch (7 days)
 
-For 7 days after the flip, once a day, count the `401` answers the api gave in the last 24 h, grouped by path and method. Each one is logged as `auth.missing_key` or `auth.invalid_key` with its `path` and `method`; no key value is ever logged. A failed or empty log read is a `FAIL`, as in 7.1, and a clean day prints `0` before the (then empty) grouped list:
+For 7 days after the flip, once a day, count the `401` answers the api gave in the last 24 h, grouped by path and method. Each one is logged as `auth.missing_key` or `auth.invalid_key` with its `path` and `method`; no key value is ever logged. A failed or empty log read is a `FAIL`, as in 7.1, the first line printed is the oldest line the read covered, and a clean day then prints `0` before the (then empty) grouped list:
 
 ```bash
 ( set -eo pipefail; : "${DC:?DC is not set}"
-out=$($DC logs --since 24h api 2>&1) || { echo "FAIL: logs read failed"; exit 1; }; [ -n "$out" ] || { echo "FAIL: no log lines in 24 h"; exit 1; }
+out=$($DC logs --timestamps --since 24h api) || { echo "FAIL: logs read failed"; exit 1; }; [ -n "$out" ] || { echo "FAIL: no log lines in 24 h"; exit 1; }
+printf '%s\n' "$out" | sed -n 1p | cut -c1-60
 printf '%s\n' "$out" | grep -cE 'auth\.(missing|invalid)_key' || true
 printf '%s\n' "$out" | grep -E 'auth\.(missing|invalid)_key' | sed 's/^[^{]*//' | jq -R -r 'fromjson? | "\(.path) \(.method)"' | sort | uniq -c || true )
 ```
 
-Each unexpected client in that list (a script, a cron job or a device that never got the key) is resolved by giving it the key or retiring it. The gate in 7.1 only sees clients that called inside its window; this watch catches the rest.
+Each unexpected client in that list (a script, a cron job or a device that never got the key) is resolved by giving it the key or retiring it. The gate in 7.1 only sees clients that called inside its window; this watch catches the rest. `$DC logs` covers only the current container, so an api recreate (a key rotation in section 10, a redeploy) discards the earlier lines: if the first timestamp printed is younger than 24 h, part of that day was not read. After an api recreate, extend the watch by a day.
 
 ## 9. Rollback, and what it means after the flip
 

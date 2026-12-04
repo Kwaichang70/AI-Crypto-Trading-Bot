@@ -409,8 +409,8 @@ q 'increase(api_auth_shadow_total{result="reject"}[24h])'
 q 'increase(api_auth_shadow_total{result="missing"}[24h])'
 `reject` and `missing` are **unchanged**
 $DC logs --timestamps api
-first=$($DC logs --timestamps api 2>&1 | sed -n 1p | cut -c1-60) || { echo "FAIL: logs read failed"; exit 1; }
-echo "$first"<NL>out=$($DC logs --since 24h api 2>&1) || { echo "FAIL: logs read failed"; exit 1; }; [ -n "$out" ]
+first=$($DC logs --timestamps api | sed -n 1p | cut -c1-60) || { echo "FAIL: logs read failed"; exit 1; }
+echo "$first"<NL>out=$($DC logs --since 24h api) || { echo "FAIL: logs read failed"; exit 1; }; [ -n "$out" ]
 jq -r '"\(.path) \(.method) \(.reason)"'
 v=$(curl -s -G 'http://127.0.0.1:9090/api/v1/query' --data-urlencode "query=$1" | jq -r '.data.result[].value[1]') && [ -n "$v" ] || { echo "FAIL: no answer for $1"; return 1; }
 grep -c 'auth.would_reject'
@@ -418,7 +418,10 @@ sort | uniq -c
 **restart the 24 h window**
 ### 8.6 Post-flip watch (7 days)
 grouped by path and method
-: "${DC:?DC is not set}"<NL>out=$($DC logs --since 24h api 2>&1) || { echo "FAIL: logs read failed"; exit 1; }
+: "${DC:?DC is not set}"<NL>out=$($DC logs --timestamps --since 24h api) || { echo "FAIL: logs read failed"; exit 1; }
+printf '%s\n' "$out" | sed -n 1p | cut -c1-60<NL>printf '%s\n' "$out" | grep -cE
+the first line printed is the oldest line the read covered
+After an api recreate, extend the watch by a day.
 grep -E 'auth\.(missing|invalid)_key'
 grep -cE 'auth\.(missing|invalid)_key' || true
 jq -R -r 'fromjson? | "\(.path) \(.method)"'
@@ -487,19 +490,25 @@ $DC up -d --build api ui
     def test_the_g3_block_fails_instead_of_printing_zero(self, part: str, tmp_path: Path) -> None:
         block = next(b for b in _fences(part) if "grep -c 'auth.would_reject'" in b)
         fake = tmp_path / "fake_dc"
-        fake.write_text('#!/bin/bash\ncat "$FAKE_LOG"\n')
+        fake.write_text(  # FAKE_WARN: the 24 h read gives a warning on stderr and no lines
+            '#!/bin/bash\nif [ -n "$FAKE_WARN" ] && [[ "$*" == *--since* ]]; then\n'
+            '  echo "warning: x" >&2; exit 0\nfi\ncat "$FAKE_LOG"\n'
+        )
         fake.chmod(0o755)
         log = tmp_path / "log"
         hit = '{"event":"auth.would_reject","path":"/a","method":"GET","reason":"missing"}'
         base = {"PATH": os.environ["PATH"], "FAKE_LOG": str(log)}
 
-        def run(dc: str | None, body: str) -> subprocess.CompletedProcess[str]:
+        def run(dc: str | None, body: str, **extra: str) -> subprocess.CompletedProcess[str]:
             log.write_text(body)
-            return _bash("-c", block, env={**base, **({"DC": dc} if dc else {})}, cwd=tmp_path)
+            env = {**base, **extra, **({"DC": dc} if dc else {})}
+            return _bash("-c", block, env=env, cwd=tmp_path)
 
         unset = run(None, hit + "\n")  # DC not set: must fail, must not print a count
         assert unset.returncode != 0 and not re.search(r"^0$", unset.stdout, re.M)
         assert run(str(fake), "").returncode != 0  # no log at all is a FAIL
+        warned = run(str(fake), "2026-12-02T00:00:00Z api | ok\n", FAKE_WARN="1")  # not a log line
+        assert warned.returncode != 0 and not re.search(r"^0$", warned.stdout, re.M)
         quiet = run(str(fake), "2026-12-02T00:00:00Z api | ok\n")
         assert quiet.returncode == 0 and re.search(r"^0$", quiet.stdout, re.M)
         found = run(str(fake), "x | " + hit + "\n")
@@ -517,7 +526,10 @@ $DC up -d --build api ui
     ) -> None:
         block = next(b for b in _fences(part) if "fromjson?" in b)
         dc = tmp_path / "dc"
-        dc.write_text('#!/bin/bash\n[ -n "$FAKE_FAIL" ] && exit 1\ncat "$FAKE_LOG"\n')
+        dc.write_text(
+            '#!/bin/bash\n[ -n "$FAKE_FAIL" ] && exit 1\n'
+            '[ -n "$FAKE_WARN" ] && echo "warning: x" >&2\ncat "$FAKE_LOG"\n'
+        )
         dc.chmod(0o755)
         log = tmp_path / "log"
         env = {"PATH": os.environ["PATH"], "DC": str(dc), "FAKE_LOG": str(log)}
@@ -529,11 +541,15 @@ $DC up -d --build api ui
         failed = run("x\n", FAKE_FAIL="1")  # compose fails: FAIL on stdout, never blank
         assert failed.returncode == 1 and "FAIL: logs read failed" in failed.stdout
         assert run("").returncode == 1  # an empty log is a FAIL too
-        clean = run("api | ok\n")
-        assert clean.returncode == 0 and clean.stdout.split() == ["0"]
+        warned = run("", FAKE_WARN="1")  # a compose warning on an empty read is not a clean day
+        assert warned.returncode == 1 and "FAIL: no log lines" in warned.stdout
+        clean = run("2026-12-03T00:00:00Z api | ok\n")
+        assert clean.returncode == 0 and clean.stdout.splitlines()[0].startswith("2026-12-03T00")
+        assert clean.stdout.split()[-1] == "0"  # the first timestamp, then the count
         hit = '{"event":"auth.missing_key","path":"/a","method":"GET"}'
         found = run(f"api | {hit}\napi | {hit}\napi | not json auth.invalid_key\n")
-        assert found.returncode == 0 and found.stdout.split() == ["3", "2", "/a", "GET"]
+        assert found.returncode == 0 and found.stdout.split()[-4:] == ["3", "2", "/a", "GET"]
+        assert found.stdout.splitlines()[0].startswith("api | {")  # the oldest line read
 
     @needs_bash
     @pytest.mark.skipif(shutil.which("jq") is None, reason="jq is not installed")
