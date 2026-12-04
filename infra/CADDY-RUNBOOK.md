@@ -277,6 +277,8 @@ same way.
 
 ## STEP 3 — Deploy the updated Docker stack
 
+**STOP. Any tree from 37-D(a) onward: do the STOP item of `docs/runbooks/deploy-fase1-minimumset.md` section 3.3 first; that runbook is the reference deploy procedure.**
+
 On the Hetzner server (SSH via Tailscale IP, or still via public IP before firewall goes live):
 
 ```bash

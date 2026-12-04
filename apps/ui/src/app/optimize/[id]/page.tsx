@@ -4,10 +4,13 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import { fetchOptimizationRun, createRun } from "@/lib/api";
+import { describeRefusal } from "@/lib/api-refusals";
 import type { OptimizeResponse, OptimizeEntry } from "@/lib/types";
 import { Header } from "@/components/layout/header";
 import { DataTable } from "@/components/ui/data-table";
 import { buildResultColumns } from "../result-columns";
+import { CostProfileBadge } from "@/components/ui/cost-profile-badge";
+import { costProfileField, relaunchCostProfile } from "@/lib/cost-profile";
 import {
   classifyIdempotencyError,
   getStructuredErrorCode,
@@ -77,6 +80,10 @@ export default function OptimizationRunDetailPage() {
       initialCapital: launchCapital,
       backtestStart: null,
       backtestEnd: null,
+      // WP2.1b: price the launched backtest like the optimization (registry
+      // profiles, including the default id and explicit legacy_* ids, are
+      // pinned; inferred / invalid / unknown fall back to the platform default).
+      ...costProfileField(relaunchCostProfile(phase.data)),
     };
 
     try {
@@ -105,7 +112,7 @@ export default function OptimizationRunDetailPage() {
         setLaunchError(IDEMPOTENCY_CLIENT_ERROR_MESSAGE);
         return;
       }
-      setLaunchError(`Failed to launch run: ${result.error.message}`);
+      setLaunchError(describeRefusal(result.error.detail, ["kill_switch_active", "job_too_large"]) ?? `Failed to launch run: ${result.error.message}`);
     } finally {
       setLaunchingRank(null);
       launchSubmitLock.release();
@@ -186,6 +193,11 @@ export default function OptimizationRunDetailPage() {
           <span className="text-slate-600">·</span>
           <span className="text-slate-400">
             Elapsed: <span className="text-slate-200">{data.elapsedSeconds}s</span>
+          </span>
+          <span className="text-slate-600">·</span>
+          {/* WP2.1b: NULL / missing costProfile reads as legacy costs */}
+          <span className="text-slate-400" data-testid="optimize-cost-line">
+            Costs: <CostProfileBadge value={data} showId />
           </span>
         </div>
       </div>

@@ -10,9 +10,10 @@
  * (forwarded unchanged, same rationale as the resume proxy).
  *
  *   1. Rejects cross-origin / non-JSON requests (WP17b-S-05).
- *   2. Validates `[id]` is a plain UUID BEFORE the admin key is ever read
+ *   2. Validates the NextAuth session and admin role (UI-level gate): 401 or
+ *      403 before anything about the request is judged (CF-97-60).
+ *   3. Validates `[id]` is a plain UUID BEFORE the admin key is ever read
  *      (WP17b-S-03).
- *   3. Validates the NextAuth session and admin role (UI-level gate).
  *   4. Reads INTERNAL_ADMIN_API_KEY from server-side env.
  *   5. Forwards `{ reason }` (+ `X-Live-Confirm-Token` when present) to
  *      FastAPI with X-Admin-Key added.
@@ -29,6 +30,7 @@
 
 import { getServerSession } from "next-auth";
 import { authOptions } from "@/lib/auth-options";
+import { apiKeyHeader, retryAfterHeaders } from "@/lib/api-server";
 import { isAdmin } from "@/lib/auth";
 import {
   checkSameOriginJsonRequest,
@@ -51,17 +53,18 @@ export async function POST(
   const rejected = checkSameOriginJsonRequest(request);
   if (rejected) return rejected;
 
-  // WP17b-S-03: validated BEFORE any session/admin-key work.
-  if (!isValidRunId(params.id)) {
-    return invalidRunIdResponse();
-  }
-
   const session = await getServerSession(authOptions);
   if (!session) {
     return Response.json({ error: "Unauthorized" }, { status: 401 });
   }
   if (!isAdmin(session)) {
     return Response.json({ error: "Admin role required" }, { status: 403 });
+  }
+
+  // CF-97-60: after the session and role checks, so an id-validation 400 never
+  // answers an unauthenticated or non-admin caller. Still before any admin-keyed fetch.
+  if (!isValidRunId(params.id)) {
+    return invalidRunIdResponse();
   }
 
   const adminKey = process.env.INTERNAL_ADMIN_API_KEY;
@@ -96,7 +99,10 @@ export async function POST(
   const liveConfirmToken = request.headers.get("X-Live-Confirm-Token");
 
   const apiBase = (process.env.INTERNAL_API_URL ?? "http://api:8000").replace(/\/$/, "");
-  const apiKey = process.env.API_KEY;
+  const keyHeader = apiKeyHeader();
+  if (!keyHeader) {
+    return Response.json({ error: "API key not configured on server" }, { status: 503 });
+  }
 
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
@@ -110,7 +116,7 @@ export async function POST(
         headers: {
           "Content-Type": "application/json",
           "X-Admin-Key": adminKey,
-          ...(apiKey ? { "X-API-Key": apiKey } : {}),
+          ...keyHeader,
           ...(liveConfirmToken ? { "X-Live-Confirm-Token": liveConfirmToken } : {}),
         },
         body: JSON.stringify({ reason: sanitisedReason }),
@@ -127,7 +133,7 @@ export async function POST(
   if (!upstream.ok) {
     return Response.json(
       { error: `Upstream returned HTTP ${upstream.status}`, status: upstream.status },
-      { status: upstream.status },
+      { status: upstream.status, headers: retryAfterHeaders(upstream) },
     );
   }
 
