@@ -12,6 +12,7 @@ import type { Strategy, JsonSchemaProperty, RunMode, RunCreateRequest } from "@/
 import { Header } from "@/components/layout/header";
 import { useToast } from "@/components/ui/toast";
 import { AdminOnly, AdminOnlyNotice } from "@/components/admin-only";
+import { describeRefusal } from "@/lib/api-refusals";
 import { LiveBanner } from "@/components/live-banner";
 import { LiveConfirmDialog } from "@/components/live-confirm-dialog";
 import { ExitConfigErrorPanel } from "@/components/exit-config-error-panel";
@@ -388,7 +389,9 @@ function NewRunInner() {
 
       // Every other code (403, kill_switch_active 409, WP1.3a 422, 400/502/5xx)
       // keeps the key (SY-70-19) and falls through to the existing panel.
-      setSubmitError(result.error.message);
+      // CF-97-80: only a backtest is refused by the research guards; paper/live keep the generic text.
+      const refusal = body.mode === "backtest" ? describeRefusal(result.error.detail, ["kill_switch_active", "job_too_large"]) : undefined;
+      setSubmitError(refusal ?? result.error.message);
       setSubmitErrorDetail(result.error.detail);
     } finally {
       setIsSubmitting(false);

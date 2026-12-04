@@ -17,6 +17,7 @@ import { fetchModelVersions, retrainModel, trainModel, activateModelVersion } fr
 import type { ModelVersion } from "@/lib/types";
 import { DataTable, type Column } from "@/components/ui/data-table";
 import { Header } from "@/components/layout/header";
+import { describeRefusal } from "@/lib/api-refusals";
 import { AdminOnly, AdminOnlyNotice } from "@/components/admin-only";
 import { useToast } from "@/components/ui/toast";
 
@@ -243,7 +244,7 @@ export default function ModelsPage() {
       );
       void load();
     } else {
-      toast(result.error.message, "error");
+      toast(describeRefusal(result.error.detail, ["kill_switch_active"]) ?? result.error.message, "error");
     }
   }
 
@@ -259,7 +260,7 @@ export default function ModelsPage() {
       toast("Retrain accepted — requires 50+ trades with this strategy", "info");
       setTimeout(() => void load(), 3000);
     } else {
-      toast(result.error.message, "error");
+      toast(describeRefusal(result.error.detail, ["kill_switch_active"]) ?? result.error.message, "error");
     }
   }
 

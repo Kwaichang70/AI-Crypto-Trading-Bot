@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import { fetchOptimizationRun, createRun } from "@/lib/api";
+import { describeRefusal } from "@/lib/api-refusals";
 import type { OptimizeResponse, OptimizeEntry } from "@/lib/types";
 import { Header } from "@/components/layout/header";
 import { DataTable } from "@/components/ui/data-table";
@@ -111,7 +112,7 @@ export default function OptimizationRunDetailPage() {
         setLaunchError(IDEMPOTENCY_CLIENT_ERROR_MESSAGE);
         return;
       }
-      setLaunchError(`Failed to launch run: ${result.error.message}`);
+      setLaunchError(describeRefusal(result.error.detail, ["kill_switch_active", "job_too_large"]) ?? `Failed to launch run: ${result.error.message}`);
     } finally {
       setLaunchingRank(null);
       launchSubmitLock.release();

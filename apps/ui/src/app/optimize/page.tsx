@@ -18,6 +18,7 @@ import type {
   OptimizationRunSummary,
 } from "@/lib/types";
 import { Header } from "@/components/layout/header";
+import { describeRefusal } from "@/lib/api-refusals";
 import { AdminOnly, AdminOnlyNotice } from "@/components/admin-only";
 import { DataTable } from "@/components/ui/data-table";
 import { ParamGridEditor } from "./param-grid-editor";
@@ -358,7 +359,8 @@ export default function OptimizePage() {
       // try the structured invalid_exit_config/exit_manager_required panel
       // (SY-13a-17: pre-validated before any bar fetch) before falling back
       // to the generic message.
-      setPhase({ kind: "error", message: result.error.message, detail: result.error.detail });
+      const refusal = describeRefusal(result.error.detail, ["kill_switch_active", "job_too_large", "aborted_kill_switch"]);
+      setPhase({ kind: "error", message: refusal ?? result.error.message, detail: result.error.detail });
     }
   }
 
@@ -412,7 +414,7 @@ export default function OptimizePage() {
         setLaunchError(IDEMPOTENCY_CLIENT_ERROR_MESSAGE);
         return;
       }
-      setLaunchError(`Failed to launch run: ${result.error.message}`);
+      setLaunchError(describeRefusal(result.error.detail, ["kill_switch_active", "job_too_large"]) ?? `Failed to launch run: ${result.error.message}`);
     } finally {
       setLaunchingRank(null);
       launchSubmitLock.release();
