@@ -55,6 +55,12 @@ logger = structlog.get_logger(__name__)
 # Sentinel: beginning of time — all trades qualify on first run
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
+# CF-97-79: the closed vocabulary of ``last_skip_reason`` (the health snapshot checks it again).
+SKIP_KILL_SWITCH = "kill_switch_active"
+SKIP_BUSY = "busy"
+SKIP_POST_CLEAR_WAIT = "kill_switch_cleared_wait"
+SKIP_REASONS = (SKIP_KILL_SWITCH, SKIP_BUSY, SKIP_POST_CLEAR_WAIT)
+
 # Allow-list of run modes whose trades may become training labels.  Backtest
 # (and optimize) trades are in-sample replays of the model's own history, so
 # they must never feed retraining (WP2.2 SY-22-11).
@@ -91,6 +97,13 @@ class RetrainingService:
         self._task: asyncio.Task[None] | None = None
         # In-memory watermark: keyed by "{symbol}::{timeframe}"
         self._last_retrain_at: dict[str, datetime] = {}
+        # CF-97-79: why the latest auto cycle did not retrain (None once one started), and the
+        # two flags that give a cleared kill switch one poll of grace.  Both are learned only from
+        # the refusal ``try_acquire`` already raises; nothing here asks the kill switch itself.
+        self._last_skip_reason: str | None = None
+        self._last_skip_at: datetime | None = None  # UTC time of the latest skip, any reason
+        self._skipped_for_kill_switch = False  # a retrain was refused by the latch in this poll
+        self._wait_after_clear = False  # the previous poll was refused by it: defer this poll
 
     # ------------------------------------------------------------------
     # S47-6 (Sprint 47): Public diagnostics surface for the
@@ -111,6 +124,26 @@ class RetrainingService:
     def check_interval_seconds(self) -> int:
         """Poll interval in seconds."""
         return self._check_interval_seconds
+
+    @property
+    def last_retrain_at(self) -> datetime | None:
+        """Latest completed retrain of this process, auto or manual; ``None`` before the first.
+
+        In memory (lost on restart); it is the newest value of ``_last_retrain_at``, which is
+        written only when a retrain finishes, never by a skip or a deferral.
+        """
+        return max(self._last_retrain_at.values(), default=None)
+
+    @property
+    def last_skip_reason(self) -> str | None:
+        """Closed reason of the latest skipped auto cycle, ``None`` once a retrain started."""
+        reason = self._last_skip_reason
+        return reason if reason in SKIP_REASONS else None
+
+    @property
+    def last_skip_at(self) -> datetime | None:
+        """UTC time of the latest skipped auto cycle, a grace deferral included; else ``None``."""
+        return self._last_skip_at
 
     # ------------------------------------------------------------------ #
     # Lifecycle
@@ -155,6 +188,8 @@ class RetrainingService:
 
             self._log.debug("retraining_service.poll_tick")
             pairs = await self._get_active_symbol_timeframe_pairs()
+            self._wait_after_clear = self._skipped_for_kill_switch  # one poll of grace (CF-97-79)
+            self._skipped_for_kill_switch = False
             for symbol, timeframe in pairs:
                 try:
                     await self._check_and_retrain(symbol, timeframe)
@@ -242,13 +277,29 @@ class RetrainingService:
             try:
                 lease = admission.try_acquire("ml_retrain")
             except admission.KillSwitchRefused:  # CF-97-32: no new research while the switch is on
+                self._skipped_for_kill_switch = True
+                self._last_skip_reason = SKIP_KILL_SWITCH
+                self._last_skip_at = datetime.now(tz=UTC)
                 self._log.info(
                     "admission.skipped_kill_switch", kind="ml_retrain", code="kill_switch_active"
                 )
                 return
             except admission.AdmissionRefused:
+                self._last_skip_reason = SKIP_BUSY
+                self._last_skip_at = datetime.now(tz=UTC)
                 self._log.info("admission.skipped_busy", symbol=symbol, timeframe=timeframe)
                 return
+            if self._wait_after_clear:  # first poll after a clear: no burst (CF-97-79)
+                lease.release()  # nothing was started: the slot is handed straight back
+                self._last_skip_reason = SKIP_POST_CLEAR_WAIT
+                self._last_skip_at = datetime.now(tz=UTC)
+                self._log.info(
+                    "retraining_service.deferred_after_kill_switch",
+                    symbol=symbol,
+                    timeframe=timeframe,
+                )
+                return
+            self._last_skip_reason = None
             job = asyncio.ensure_future(
                 self._do_retrain(symbol=symbol, timeframe=timeframe, trigger="auto")
             )

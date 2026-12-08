@@ -27,7 +27,8 @@ API-key auth required (operational endpoint -- mirrors /api/v1/runs).
 
 from __future__ import annotations
 
-from typing import Any
+from datetime import datetime
+from typing import Any, Literal, get_args
 
 from fastapi import APIRouter, Request
 from pydantic import BaseModel, Field, field_validator
@@ -123,6 +124,11 @@ class ContextPollerHealth(BaseModel):
     series: list[ContextSeriesHealth] = Field(default_factory=list)
 
 
+#: CF-97-79: the closed vocabulary of ``RetrainingServiceHealth.last_skip_reason`` (same three
+#: values as ``retraining.SKIP_REASONS``; a test keeps the two in step).
+RetrainSkipReason = Literal["kill_switch_active", "busy", "kill_switch_cleared_wait"]
+
+
 class RetrainingServiceHealth(BaseModel):
     """Health snapshot for the ML retraining poller."""
 
@@ -130,6 +136,14 @@ class RetrainingServiceHealth(BaseModel):
     running: bool = Field(description="True if the poll task is alive")
     min_trades_for_retrain: int | None = Field(default=None)
     check_interval_seconds: int | None = Field(default=None)
+    last_retrain_at: datetime | None = Field(
+        default=None, description="Latest completed retrain in this process (auto or manual)."
+    )
+    last_skip_reason: RetrainSkipReason | None = Field(
+        default=None,
+        description="Why the latest auto-retrain cycle did not retrain; None once one started.",
+    )
+    last_skip_at: datetime | None = Field(default=None, description="UTC time of the latest skip.")
 
 
 class ActiveRunsHealth(BaseModel):
@@ -229,11 +243,17 @@ async def background_health(request: Request) -> BackgroundHealthResponse:
     # property-rename time rather than silently returning None.
     rsvc = container.services.retraining_service if container is not None else None
     if rsvc is not None:
+        last_at = getattr(rsvc, "last_retrain_at", None)
+        skip = getattr(rsvc, "last_skip_reason", None)
+        skip_at = getattr(rsvc, "last_skip_at", None)
         rsvc_health = RetrainingServiceHealth(
             configured=True,
             running=bool(getattr(rsvc, "running", False)),
             min_trades_for_retrain=getattr(rsvc, "min_trades_for_retrain", None),
             check_interval_seconds=getattr(rsvc, "check_interval_seconds", None),
+            last_retrain_at=last_at if isinstance(last_at, datetime) else None,
+            last_skip_reason=skip if skip in get_args(RetrainSkipReason) else None,
+            last_skip_at=skip_at if isinstance(skip_at, datetime) else None,
         )
     else:
         rsvc_health = RetrainingServiceHealth(configured=False, running=False)

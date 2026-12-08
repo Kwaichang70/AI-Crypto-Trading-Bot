@@ -117,6 +117,7 @@ class TestBackgroundHealthEndpoint:
         assert set(body["retraining_service"].keys()) == {
             "configured", "running",
             "min_trades_for_retrain", "check_interval_seconds",
+            "last_retrain_at", "last_skip_reason", "last_skip_at",  # CF-97-79
         }
         assert set(body["active_runs"].keys()) == {"count", "run_ids"}
         assert set(body["fx_cache_warmer"].keys()) == {  # M6 (Sprint 49)
