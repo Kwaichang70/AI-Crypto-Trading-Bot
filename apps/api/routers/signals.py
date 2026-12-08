@@ -3,10 +3,10 @@ apps/api/routers/signals.py
 -----------------------------
 GET /api/v1/signals/current — current cached values for all market signal sources.
 
-This endpoint is intentionally unauthenticated (no API key required) because
-it returns read-only, publicly-sourced market data that the context poller (CF-24-01)
-already validated and cached.  It never touches the database and never
-triggers a new outbound HTTP request — it only reads in-process cache values.
+This endpoint needs the API key like the rest (CF-97-96, D-118).  It returns read-only,
+cached market data that the context poller (CF-24-01) already validated; it never touches
+the database and never triggers an outbound HTTP request — it only reads in-process cache
+values.
 
 Signal sources
 --------------

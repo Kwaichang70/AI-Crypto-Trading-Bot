@@ -170,7 +170,7 @@
   "path": "/api/v1/runs/{run_id}/trades"
  },
  {
-  "dependency": "none",
+  "dependency": "key",
   "method": "GET",
   "path": "/api/v1/signals/current"
  },
