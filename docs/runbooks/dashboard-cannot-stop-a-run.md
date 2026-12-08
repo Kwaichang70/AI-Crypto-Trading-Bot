@@ -173,6 +173,12 @@ jq -r '.positions[] | "\(.symbol) \(.quantity)"' "$OUT"
 3. Stop the api process. With compose: `$DC stop api` (`DC` is defined in `deploy-fase1-minimumset.md`, section 0). If compose will not load, use the plain Docker CLI: `docker ps --filter 'name=-api-1$' --format '{{.Names}}'` prints the container whose name ends in `-api-1`; then `docker stop` with that name. This stops every engine; live runs come back `orphaned` and are never resumed on their own (`cf2401-live-context.md` explains stop versus kill, and `$DC kill api` for a hung process).
 4. Go to the exchange's own interface. Find the run's orders by the client-id prefix `<RUN>-` (the run id and a dash) and cancel them. **Sell at most the smaller of the recorded quantity (step 2) and the fills-derived quantity** (the run's own fills: buys minus sells); if you did not record a quantity in step 2, use the fills-derived one alone. A stop during a flatten can leave the ledger behind the exchange: this is why the fills-derived quantity can be smaller than the recorded one. **Never sell more than that quantity or the free balance, and never use "Max".** With the api down nothing enters and nothing exits on the bot's side, so positions and orders stay at the exchange unmanaged until you act. Record it and escalate.
 
+### 4.7 Research while the kill switch is latched
+
+While the kill switch is latched, the api refuses new research (backtests, optimisations, ML training and retraining) with `409` and code `kill_switch_active`. That is by design. Do not clear the switch to run research or to diagnose it (4.5 is only for after the cause is known); run research off the server.
+
+A running optimisation stops at the next combination after a latch, and its request ends with `409` and code `aborted_kill_switch`: usually 10 to 25 s, and up to a minute or more for a heavy strategy on one long symbol (measured 75 s for `momentum_breakout`, 1 symbol, 50,000 bars). Nothing is saved; run it again after the clear. The dashboard waits up to 305 s for an optimisation launch, so it normally shows the stopped message itself; a client with a shorter limit may give up first and see a timeout instead. The log event `optimize.aborted_kill_switch` is the evidence either way. Backtests and ML jobs that were already running finish. A request above the server's size limit gets `422` and code `job_too_large` (deploy runbook, section 3.8).
+
 ## 5. What each status code means
 
 | Status | Meaning |
