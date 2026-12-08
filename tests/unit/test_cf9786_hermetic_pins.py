@@ -6,6 +6,7 @@ violation (otherwise the guard would fail the test, which is its job for every o
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import os
 import re
@@ -98,7 +99,7 @@ def test_cf9797_a_url_that_merely_contains_sqlite_is_not_a_sqlite_engine() -> No
 
 
 def test_cf9786_an_in_memory_sqlite_engine_is_allowed() -> None:
-    create_engine("sqlite://").dispose()
+    create_engine("sqlite://", echo=False, hide_parameters=True).dispose()  # keywords flow through
     assert _consume() == []
 
 
@@ -123,19 +124,20 @@ def test_cf9786_the_allow_lists_are_short_and_each_has_a_reason() -> None:
     assert not guard.DB_PORTS & {8123}
 
 
-def test_cf9786_an_allow_listed_file_may_use_loopback_but_never_a_database_port(
+def test_cf9786_an_allow_listed_file_may_use_loopback_only_to_a_port_it_serves(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(guard.STATE, "file", next(iter(guard.ALLOW_LOOPBACK)))
-    port = _closed_loopback_port()
-    with socket.socket() as sock:
-        with pytest.raises(OSError) as refused:  # the OS answers: nothing listens on this port
-            sock.connect(("127.0.0.1", port))
-        assert not isinstance(refused.value, guard.HermeticityViolation)
+    with socket.socket() as server:
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)  # the guard records this port as served by this test
+        with socket.socket() as client:
+            client.connect(("127.0.0.1", server.getsockname()[1]))
     assert _consume() == []
-    with socket.socket() as sock, pytest.raises(guard.HermeticityViolation):
-        sock.connect(("127.0.0.1", 5432))
-    assert len(_consume()) == 1
+    for port in (_closed_loopback_port(), 5432, 55432):  # not served, or a database port
+        with socket.socket() as sock, pytest.raises(guard.HermeticityViolation):
+            sock.connect(("127.0.0.1", port))
+    assert len(_consume()) == 3
 
 
 def test_cf9786_the_engine_singleton_is_set_by_the_application() -> None:
@@ -169,10 +171,16 @@ PLANTED = textwrap.dedent(
 
 
 def _run_child(
-    tmp_path: Path, source: str, guard_on: bool = True, extra_env: dict[str, str] | None = None
+    tmp_path: Path,
+    source: str,
+    guard_on: bool = True,
+    extra_env: dict[str, str] | None = None,
+    files: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run ``source`` as a test file in a child pytest, with the guard loaded as a plugin or not."""
     (tmp_path / "test_planted.py").write_text(source, encoding="utf-8")
+    for name, text in (files or {}).items():
+        (tmp_path / name).write_text(text, encoding="utf-8")  # in the child's cwd, a pytest tmp dir
     env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(ROOT), *sys.path]), **(extra_env or {})}
     plugin = ["-p", "tests.unit.conftest"] if guard_on else []
     argv = [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", *plugin, "-o", "addopts="]
@@ -217,6 +225,13 @@ ENV_NAMES = (
     "PGDATABASE",
     "PGSERVICE",
     "PGPASSFILE",
+    "PGHOSTADDR",
+    "PGSERVICEFILE",
+    "POSTGRES_HOST",
+    "POSTGRES_PORT",
+    "POSTGRES_USER",
+    "POSTGRES_PASSWORD",
+    "POSTGRES_DB",
 )
 ENV_CHILD = f"""
 import os
@@ -242,3 +257,174 @@ def test_cf9797_every_database_variable_is_removed_from_each_unit_test(tmp_path:
 
 def test_cf9797_the_stripped_list_is_the_expected_literal() -> None:
     assert guard.STRIPPED_ENV == ENV_NAMES
+
+
+# ---------------------------------------------------------------------------
+# CF-97-99
+# ---------------------------------------------------------------------------
+SETTINGS_CHILD = """
+from api.config import get_settings
+
+
+def test_settings_ignore_planted_postgres_variables_and_env_files():
+    settings = get_settings()
+    assert settings.postgres_port == 5432 and settings.postgres_host == "localhost"
+    assert ":5432/" in settings.database_url.get_secret_value()
+"""
+PLANTED_ENV_FILE = "POSTGRES_PORT=55432\nPOSTGRES_HOST=planted-env-file-host\n"
+
+
+@pytest.mark.parametrize(
+    ("extra_env", "files"),
+    [
+        ({"POSTGRES_PORT": "55432", "POSTGRES_HOST": "planted-host"}, None),
+        ({}, {".env": PLANTED_ENV_FILE}),
+        ({}, {".env.local": PLANTED_ENV_FILE}),
+    ],
+    ids=["environment", "dot-env", "dot-env-local"],
+)
+def test_cf9799_planted_postgres_settings_never_reach_settings(
+    tmp_path: Path, extra_env: dict[str, str], files: dict[str, str] | None
+) -> None:
+    control = _run_child(tmp_path, SETTINGS_CHILD, guard_on=False, extra_env=extra_env, files=files)
+    assert control.returncode == 1, "the plant must reach Settings without the guard"
+    done = _run_child(tmp_path, SETTINGS_CHILD, extra_env=extra_env, files=files)
+    assert done.returncode == 0 and "1 passed" in done.stdout, done.stdout[-800:]
+
+
+IMPORT_TIME_CHILD = (
+    "from api.config import get_settings\n\nCACHED_AT_IMPORT = get_settings()\n" + SETTINGS_CHILD
+)
+
+
+def test_cf9799_a_settings_cache_filled_at_import_time_does_not_reach_a_test(
+    tmp_path: Path,
+) -> None:
+    planted = {"POSTGRES_PORT": "55432"}  # read when the module is imported, before any fixture
+    control = _run_child(tmp_path, IMPORT_TIME_CHILD, guard_on=False, extra_env=planted)
+    assert control.returncode == 1, "the cached import-time value must reach the test unguarded"
+    done = _run_child(tmp_path, IMPORT_TIME_CHILD, extra_env=planted)
+    assert done.returncode == 0 and "1 passed" in done.stdout, done.stdout[-800:]
+
+
+def test_cf9799_the_settings_cache_is_cleared_for_every_test_first() -> None:
+    from api.config import get_settings
+
+    assert get_settings.cache_info().currsize == 0
+    get_settings()  # a value cached here must not reach the next test
+
+
+def test_cf9799_the_settings_cache_is_cleared_for_every_test_second() -> None:
+    from api.config import get_settings
+
+    assert get_settings.cache_info().currsize == 0
+
+
+def test_cf9799_the_engine_guard_refuses_a_non_sqlite_driver_called_directly() -> None:
+    from sqlalchemy.engine import base
+
+    assert base.Engine is guard.GuardedEngine
+    with pytest.raises(guard.HermeticityViolation):
+        base.Engine.__init__(base.Engine.__new__(base.Engine), None, None, "squid://h/x")
+    assert "real engine for" in _consume()[0]
+
+
+def test_cf9799_the_call_site_skips_library_frames() -> None:
+    lineno = sys._getframe().f_lineno + 2
+    with pytest.raises(guard.HermeticityViolation):
+        socket.create_connection(("203.0.113.7", 443), timeout=1)  # socket.py sits in between
+    message = _consume()[0]
+    assert message.endswith(f" at tests/unit/test_cf9786_hermetic_pins.py:{lineno}")
+    assert "socket.py" not in message
+
+
+def test_cf9799_a_postgres_unix_socket_is_refused_but_other_unix_paths_are_not(
+    tmp_path: Path,
+) -> None:
+    pg = tmp_path / ".s.PGSQL.5432"
+    for address in (str(pg), os.fsencode(pg)):
+        for method in ("connect", "connect_ex"):
+            with socket.socket(socket.AF_UNIX) as sock, pytest.raises(guard.HermeticityViolation):
+                getattr(sock, method)(address)
+    assert len(_consume()) == 4
+    with socket.socket(socket.AF_UNIX) as sock, pytest.raises(OSError) as err:
+        sock.connect(str(tmp_path / "plain.sock"))  # the OS answers: no such file
+    assert not isinstance(err.value, guard.HermeticityViolation) and _consume() == []
+
+
+def test_cf9799_the_allow_list_key_is_the_path_below_tests_unit() -> None:
+    inside = guard.UNIT_DIR / "sub" / "test_cf2401_poller.py"
+    assert guard._file_key(inside) == "sub/test_cf2401_poller.py"  # not the bare file name
+    assert guard._file_key(guard.UNIT_DIR / "test_cf2401_poller.py") in guard.ALLOW_LOOPBACK
+    assert (
+        guard._file_key(Path("/elsewhere/test_cf2401_poller.py"))
+        == "/elsewhere/test_cf2401_poller.py"
+    )
+    assert guard.STATE.file == "test_cf9786_hermetic_pins.py"
+
+
+GUARD_NAMES = {"STATE", "ALLOW_LOOPBACK", "ALLOW_ENGINE", "engine_allowed"}
+
+
+def _uses_guard_state(source: str) -> list[int]:
+    return [
+        node.lineno
+        for node in ast.walk(ast.parse(source))
+        if (isinstance(node, ast.Name) and node.id in GUARD_NAMES)
+        or (isinstance(node, ast.Attribute) and node.attr in GUARD_NAMES)
+        or (isinstance(node, ast.alias) and node.name in GUARD_NAMES)
+    ]
+
+
+def test_cf9799_no_other_unit_test_can_widen_the_allow_lists() -> None:
+    assert _uses_guard_state(
+        "from tests.unit import conftest as g\ng.ALLOW_LOOPBACK['x'] = 'y'"
+    ) == [2]
+    assert _uses_guard_state("from tests.unit.conftest import STATE\nSTATE.file = 'x'") == [1, 2]
+    assert _uses_guard_state("x = 1\nSTATES = 2") == []
+    offenders = [
+        f"{path.name}:{line}"
+        for path in sorted(guard.UNIT_DIR.rglob("test_*.py"))
+        if path.name != Path(__file__).name
+        for line in _uses_guard_state(path.read_text(encoding="utf-8"))
+    ]
+    assert offenders == []
+
+
+BASE_CONFIG_CHILD = """
+from common.config import BaseAppConfig
+
+
+def test_base_config_ignores_planted_env_files():
+    assert BaseAppConfig().log_level == "INFO"
+"""
+
+
+@pytest.mark.parametrize("name", [".env", ".env.local"])
+def test_cf9799_the_second_settings_base_never_reads_an_env_file_either(
+    tmp_path: Path, name: str
+) -> None:
+    files = {name: "LOG_LEVEL=planted\n"}  # BaseAppConfig (packages/common), not api Settings
+    control = _run_child(tmp_path, BASE_CONFIG_CHILD, guard_on=False, files=files)
+    assert control.returncode == 1, "the planted file must reach BaseAppConfig without the guard"
+    done = _run_child(tmp_path, BASE_CONFIG_CHILD, files=files)
+    assert done.returncode == 0 and "1 passed" in done.stdout, done.stdout[-800:]
+
+
+def test_cf9799_a_symlink_to_a_postgres_unix_socket_is_refused(tmp_path: Path) -> None:
+    link = tmp_path / "innocent.sock"
+    link.symlink_to(tmp_path / ".s.PGSQL.5432")  # dangling is enough: no real socket needed
+    for address in (str(link), os.fsencode(link)):
+        for method in ("connect", "connect_ex"):
+            with socket.socket(socket.AF_UNIX) as sock, pytest.raises(guard.HermeticityViolation):
+                getattr(sock, method)(address)
+    assert len(_consume()) == 4
+
+
+@pytest.mark.parametrize("name", ["gethostbyname", "gethostbyname_ex"])
+def test_cf9799_the_other_host_lookups_are_refused_for_names_only(name: str) -> None:
+    lookup = getattr(socket, name)
+    with pytest.raises(guard.HermeticityViolation):
+        lookup("api.example.invalid")
+    assert "api.example.invalid" in _consume()[0]
+    assert lookup("localhost") and lookup("127.0.0.1") and _consume() == []

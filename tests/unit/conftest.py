@@ -13,12 +13,18 @@ Two layers, both autouse:
 * ``socket.connect`` / ``connect_ex`` / ``getaddrinfo`` and ``Engine.__init__`` are guarded. A
   forbidden attempt raises, is recorded, and FAILS the test at teardown even if the code under test
   swallows the exception. Database ports are never allowed, not even for the allow-lists below.
+
+Known limits (SE-9786-02, SE-9797-02): subprocesses, raw ``_socket``, UDP and ``gethostbyname`` are
+not guarded; the guard exists only while a test's fixture is active, so a connect at import time or
+from a thread between tests is not seen; and a ``get_settings()`` call at import time caches values
+read before the fixture strips the environment (the fixture clears that cache for every test).
 """
 
 from __future__ import annotations
 
 import contextlib
 import ipaddress
+import os
 import socket
 import traceback
 from collections.abc import Iterator
@@ -26,6 +32,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from pydantic_settings import BaseSettings
+from sqlalchemy.engine import base as engine_base
 
 DB_PORTS = frozenset({1433, 3306, 5432, 5433, 6379, 6432, 27017, 55432})  # 55432: scratch cluster
 #: removed from every unit test's environment (a test that needs one sets it itself, afterwards)
@@ -41,12 +49,21 @@ STRIPPED_ENV = (
     "PGDATABASE",
     "PGSERVICE",
     "PGPASSFILE",
+    "PGHOSTADDR",
+    "PGSERVICEFILE",
+    "POSTGRES_HOST",
+    "POSTGRES_PORT",
+    "POSTGRES_USER",
+    "POSTGRES_PASSWORD",
+    "POSTGRES_DB",
 )
 THIS_FILE = Path(__file__).resolve()
 REPO_ROOT = THIS_FILE.parents[2]
+UNIT_DIR = THIS_FILE.parent
 LOOPBACK = frozenset({"127.0.0.1", "::1", "localhost"})
 
-#: file -> reason. Loopback connects to a NON-database port only.
+#: path relative to tests/unit -> reason. Loopback connects, only to a port the test itself serves
+#: (a ``listen`` on it was seen in this test), and never to a database port.
 ALLOW_LOOPBACK = {
     "test_cf2401_poller.py": "serves the provider-fetch tests from an in-process loopback server",
 }
@@ -61,6 +78,7 @@ class State:
         self.violations: list[str] = []
         self.file = ""
         self.engine_ok = 0
+        self.served: set[int] = set()
 
 
 STATE = State()
@@ -89,11 +107,15 @@ def _record(message: str) -> HermeticityViolation:
 
 def _check_address(address: object) -> None:
     if not (isinstance(address, tuple) and address):
-        return  # AF_UNIX path: local only
+        with contextlib.suppress(TypeError, ValueError):  # AF_UNIX: local, not Postgres
+            raw = os.fsencode(address)  # type: ignore[arg-type]
+            if b".s.PGSQL" in raw or b".s.PGSQL" in os.path.realpath(raw):  # also via a symlink
+                raise _record("connect to a Postgres Unix socket")
+        return
     host, port = str(address[0]), address[1] if len(address) > 1 else 0
     if port in DB_PORTS:
         raise _record(f"connect to a database port ({host}:{port})")
-    if host in LOOPBACK and STATE.file in ALLOW_LOOPBACK:
+    if host in LOOPBACK and STATE.file in ALLOW_LOOPBACK and port in STATE.served:
         return
     raise _record(f"TCP connect to {host}:{port} (allow-listed files: {sorted(ALLOW_LOOPBACK)})")
 
@@ -106,6 +128,27 @@ def _is_name(host: object) -> bool:
     except ValueError:
         return True
     return False
+
+
+class GuardedEngine(engine_base.Engine):
+    """``Engine`` that refuses a real (non-sqlite) engine. ``**kwargs`` keeps SQLAlchemy reading the
+    keyword names from the base class, so the signature is not mirrored (CR2-9786-06)."""
+
+    def __init__(self, pool: Any, dialect: Any, url: Any, **kwargs: Any) -> None:
+        if not (STATE.engine_ok or str(url).startswith("sqlite") or STATE.file in ALLOW_ENGINE):
+            raise _record(f"real engine for {getattr(url, 'drivername', '?')}")
+        super().__init__(pool, dialect, url, **kwargs)
+
+
+def _file_key(path: Path) -> str:
+    """Allow-list key: the path relative to tests/unit; a file outside it keys by its full path."""
+    return path.relative_to(UNIT_DIR).as_posix() if UNIT_DIR in path.parents else str(path)
+
+
+def _settings_classes(base: type = BaseSettings) -> Iterator[type]:
+    for sub in base.__subclasses__():
+        yield sub
+        yield from _settings_classes(sub)
 
 
 @contextlib.contextmanager
@@ -123,16 +166,20 @@ async def _refuse_connection() -> Any:
 
 @pytest.fixture(autouse=True)
 def _hermetic_unit_harness(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> Any:
-    from sqlalchemy.engine import Engine
-
+    from api.config import get_settings
     from api.db import session as db_session
 
     for name in STRIPPED_ENV:
         monkeypatch.delenv(name, raising=False)
+    for cls in _settings_classes():  # no .env or .env.local reaches a Settings class
+        if cls.model_config.get("env_file"):
+            monkeypatch.setitem(cls.model_config, "env_file", None)
+    get_settings.cache_clear()
     STATE.violations = []
-    STATE.file = request.node.path.name
+    STATE.served = set()
+    STATE.file = _file_key(request.node.path)
     real_connect, real_connect_ex = socket.socket.connect, socket.socket.connect_ex
-    real_getaddrinfo, real_engine_init = socket.getaddrinfo, Engine.__init__
+    real_listen = socket.socket.listen
     real_create = db_session.create_async_engine
 
     def connect(self: socket.socket, address: Any) -> Any:
@@ -143,30 +190,18 @@ def _hermetic_unit_harness(request: pytest.FixtureRequest, monkeypatch: pytest.M
         _check_address(address)
         return real_connect_ex(self, address)
 
-    def getaddrinfo(host: Any, *args: Any, **kwargs: Any) -> Any:
-        if _is_name(host):
-            raise _record(f"name lookup of {host}") from None
-        return real_getaddrinfo(host, *args, **kwargs)
+    def listen(self: socket.socket, *args: Any) -> Any:
+        if self.family in (socket.AF_INET, socket.AF_INET6):
+            STATE.served.add(self.getsockname()[1])  # a port this test serves itself
+        return real_listen(self, *args)
 
-    # The parameter list mirrors Engine.__init__: SQLAlchemy reads it to split create_engine()'s
-    # keyword arguments, so a (*args, **kwargs) wrapper would make it reject echo and the like.
-    def engine_init(
-        self: Any,
-        pool: Any,
-        dialect: Any,
-        url: Any,
-        logging_name: Any = None,
-        echo: Any = None,
-        query_cache_size: int = 500,
-        execution_options: Any = None,
-        hide_parameters: bool = False,
-    ) -> None:
-        if not (STATE.engine_ok or str(url).startswith("sqlite") or STATE.file in ALLOW_ENGINE):
-            raise _record(f"real engine for {getattr(url, 'drivername', '?')}")
-        real_engine_init(
-            self, pool, dialect, url, logging_name, echo, query_cache_size, execution_options,
-            hide_parameters,
-        )  # fmt: skip
+    def guarded_lookup(real: Any) -> Any:
+        def lookup(host: Any, *args: Any, **kwargs: Any) -> Any:
+            if _is_name(host):
+                raise _record(f"name lookup of {host}") from None
+            return real(host, *args, **kwargs)
+
+        return lookup
 
     def refusing_engine(url: Any, **kwargs: Any) -> Any:
         with engine_allowed():
@@ -174,12 +209,15 @@ def _hermetic_unit_harness(request: pytest.FixtureRequest, monkeypatch: pytest.M
 
     monkeypatch.setattr(socket.socket, "connect", connect)
     monkeypatch.setattr(socket.socket, "connect_ex", connect_ex)
-    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
-    monkeypatch.setattr(Engine, "__init__", engine_init)
+    monkeypatch.setattr(socket.socket, "listen", listen)
+    for lookup_name in ("getaddrinfo", "gethostbyname", "gethostbyname_ex"):
+        monkeypatch.setattr(socket, lookup_name, guarded_lookup(getattr(socket, lookup_name)))
+    monkeypatch.setattr(engine_base, "Engine", GuardedEngine)  # create_engine reads base.Engine
     monkeypatch.setattr(db_session, "create_async_engine", refusing_engine)
     monkeypatch.setattr(db_session, "_engine", None)
     monkeypatch.setattr(db_session, "_session_factory", None)
     yield
+    get_settings.cache_clear()
     found, STATE.violations = STATE.violations, []
     if found:
         pytest.fail("tests/unit must be hermetic (CF-97-86): " + "; ".join(found), pytrace=False)
