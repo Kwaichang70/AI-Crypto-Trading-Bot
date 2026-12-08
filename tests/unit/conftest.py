@@ -20,12 +20,30 @@ from __future__ import annotations
 import contextlib
 import ipaddress
 import socket
+import traceback
 from collections.abc import Iterator
+from pathlib import Path
 from typing import Any
 
 import pytest
 
-DB_PORTS = frozenset({1433, 3306, 5432, 5433, 6379, 6432, 27017})
+DB_PORTS = frozenset({1433, 3306, 5432, 5433, 6379, 6432, 27017, 55432})  # 55432: scratch cluster
+#: removed from every unit test's environment (a test that needs one sets it itself, afterwards)
+STRIPPED_ENV = (
+    "DATABASE_URL",
+    "CONTEXT_STORE_TEST_DATABASE_URL",
+    "OHLCV_STORE_TEST_DATABASE_URL",
+    "MIGRATION_TEST_DATABASE_URL",
+    "PGHOST",
+    "PGPORT",
+    "PGUSER",
+    "PGPASSWORD",
+    "PGDATABASE",
+    "PGSERVICE",
+    "PGPASSFILE",
+)
+THIS_FILE = Path(__file__).resolve()
+REPO_ROOT = THIS_FILE.parents[2]
 LOOPBACK = frozenset({"127.0.0.1", "::1", "localhost"})
 
 #: file -> reason. Loopback connects to a NON-database port only.
@@ -52,7 +70,19 @@ class HermeticityViolation(Exception):
     """Raised, and recorded, when a unit test reaches for a database or the network."""
 
 
+def _call_site() -> str:
+    """The innermost frame that is neither this file nor library code: the offender (no source)."""
+    for frame in reversed(traceback.extract_stack()):
+        path = Path(frame.filename)
+        if path == THIS_FILE or "/lib/python" in frame.filename:
+            continue
+        shown = path.relative_to(REPO_ROOT) if REPO_ROOT in path.parents else Path(path.name)
+        return f"{shown}:{frame.lineno}"
+    return "?"
+
+
 def _record(message: str) -> HermeticityViolation:
+    message = f"{message} at {_call_site()}"
     STATE.violations.append(message)
     return HermeticityViolation(message)
 
@@ -97,6 +127,8 @@ def _hermetic_unit_harness(request: pytest.FixtureRequest, monkeypatch: pytest.M
 
     from api.db import session as db_session
 
+    for name in STRIPPED_ENV:
+        monkeypatch.delenv(name, raising=False)
     STATE.violations = []
     STATE.file = request.node.path.name
     real_connect, real_connect_ex = socket.socket.connect, socket.socket.connect_ex

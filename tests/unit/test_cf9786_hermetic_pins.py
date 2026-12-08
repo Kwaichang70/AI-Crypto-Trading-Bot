@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -24,12 +25,29 @@ from tests.unit import conftest as guard
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def _closed_loopback_port() -> int:
+    """An ephemeral loopback port that was just free (bound, then closed), never a database port."""
+    while True:
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port: int = probe.getsockname()[1]
+        if port not in guard.DB_PORTS:
+            return port
+
+
 def _consume() -> list[str]:
     found, guard.STATE.violations = guard.STATE.violations, []
     return found
 
 
-@pytest.mark.parametrize("port", sorted(guard.DB_PORTS))
+EXPECTED_DB_PORTS = (1433, 3306, 5432, 5433, 6379, 6432, 27017, 55432)  # 55432: the scratch cluster
+
+
+def test_cf9797_the_database_port_set_is_the_expected_literal() -> None:
+    assert guard.DB_PORTS == frozenset(EXPECTED_DB_PORTS)  # dropping or adding a port must be seen
+
+
+@pytest.mark.parametrize("port", EXPECTED_DB_PORTS)
 def test_cf9786_a_connect_to_a_database_port_is_refused_and_recorded(port: int) -> None:
     for connect in ("connect", "connect_ex"):
         with socket.socket() as sock, pytest.raises(guard.HermeticityViolation):
@@ -69,6 +87,16 @@ def test_cf9786_a_real_engine_is_refused_and_recorded() -> None:
     assert len(found) == 2 and all("real engine" in f for f in found)
 
 
+def test_cf9797_a_url_that_merely_contains_sqlite_is_not_a_sqlite_engine() -> None:
+    for url in (
+        "postgresql+asyncpg://sqlite.example.invalid/x",
+        "postgresql+asyncpg://u:p@db.example.invalid/sqlite",
+    ):
+        with pytest.raises(guard.HermeticityViolation):
+            create_async_engine(url)
+    assert len(_consume()) == 2
+
+
 def test_cf9786_an_in_memory_sqlite_engine_is_allowed() -> None:
     create_engine("sqlite://").dispose()
     assert _consume() == []
@@ -99,9 +127,10 @@ def test_cf9786_an_allow_listed_file_may_use_loopback_but_never_a_database_port(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(guard.STATE, "file", next(iter(guard.ALLOW_LOOPBACK)))
+    port = _closed_loopback_port()
     with socket.socket() as sock:
         with pytest.raises(OSError) as refused:  # the OS answers: nothing listens on this port
-            sock.connect(("127.0.0.1", 8123))
+            sock.connect(("127.0.0.1", port))
         assert not isinstance(refused.value, guard.HermeticityViolation)
     assert _consume() == []
     with socket.socket() as sock, pytest.raises(guard.HermeticityViolation):
@@ -112,9 +141,9 @@ def test_cf9786_an_allow_listed_file_may_use_loopback_but_never_a_database_port(
 def test_cf9786_the_engine_singleton_is_set_by_the_application() -> None:
     from api.db import session as db_session
 
-    assert db_session._engine is None
-    db_session.get_engine()
-    assert db_session._engine is not None
+    assert db_session._engine is None and db_session._session_factory is None
+    db_session.get_session_factory()  # builds the engine and the factory
+    assert db_session._engine is not None and db_session._session_factory is not None
 
 
 def test_cf9786_the_engine_singleton_does_not_leak_into_the_next_test() -> None:
@@ -139,25 +168,16 @@ PLANTED = textwrap.dedent(
 )
 
 
-def test_cf9786_a_planted_offender_fails_even_when_the_error_is_swallowed(tmp_path: Path) -> None:
-    (tmp_path / "test_planted.py").write_text(PLANTED, encoding="utf-8")
-    env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(ROOT), *sys.path])}
-    done = subprocess.run(  # noqa: S603
-        [
-            sys.executable,
-            "-m",
-            "pytest",
-            "-p",
-            "no:cacheprovider",
-            "-p",
-            "tests.unit.conftest",
-            "-o",
-            "addopts=",
-            "-q",
-            "--rootdir",
-            str(tmp_path),
-            str(tmp_path),
-        ],
+def _run_child(
+    tmp_path: Path, source: str, guard_on: bool = True, extra_env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
+    """Run ``source`` as a test file in a child pytest, with the guard loaded as a plugin or not."""
+    (tmp_path / "test_planted.py").write_text(source, encoding="utf-8")
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(ROOT), *sys.path]), **(extra_env or {})}
+    plugin = ["-p", "tests.unit.conftest"] if guard_on else []
+    argv = [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", *plugin, "-o", "addopts="]
+    return subprocess.run(  # noqa: S603
+        [*argv, "-q", "--rootdir", str(tmp_path), str(tmp_path)],
         cwd=tmp_path,
         env=env,
         capture_output=True,
@@ -165,7 +185,60 @@ def test_cf9786_a_planted_offender_fails_even_when_the_error_is_swallowed(tmp_pa
         check=False,
         timeout=60,
     )
+
+
+def test_cf9786_a_planted_offender_fails_even_when_the_error_is_swallowed(tmp_path: Path) -> None:
+    done = _run_child(tmp_path, PLANTED)
     assert done.returncode == 1, done.stdout[-800:]
     assert "tests/unit must be hermetic (CF-97-86)" in done.stdout
     assert "database port (127.0.0.1:5432)" in done.stdout
+    assert re.search(r"database port \(127\.0\.0\.1:5432\) at test_planted\.py:\d+", done.stdout)
     assert "1 passed" in done.stdout and "1 error" in done.stdout
+
+
+def test_cf9797_a_violation_names_the_offending_line_not_the_guard() -> None:
+    lineno = sys._getframe().f_lineno + 2
+    with socket.socket() as sock, pytest.raises(guard.HermeticityViolation) as raised:
+        sock.connect(("203.0.113.7", 443))
+    message = _consume()[0]
+    assert message.endswith(f" at tests/unit/test_cf9786_hermetic_pins.py:{lineno}")
+    assert str(raised.value) == message and "conftest" not in message
+
+
+ENV_NAMES = (
+    "DATABASE_URL",
+    "CONTEXT_STORE_TEST_DATABASE_URL",
+    "OHLCV_STORE_TEST_DATABASE_URL",
+    "MIGRATION_TEST_DATABASE_URL",
+    "PGHOST",
+    "PGPORT",
+    "PGUSER",
+    "PGPASSWORD",
+    "PGDATABASE",
+    "PGSERVICE",
+    "PGPASSFILE",
+)
+ENV_CHILD = f"""
+import os
+
+NAMES = {ENV_NAMES!r}
+
+def test_planted_variables_are_gone():
+    assert [name for name in NAMES if name in os.environ] == []
+
+def test_a_test_may_set_its_own_afterwards(monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "postgresql+asyncpg://test@localhost/test")
+    assert os.environ["DATABASE_URL"].endswith("/test")
+"""
+
+
+def test_cf9797_every_database_variable_is_removed_from_each_unit_test(tmp_path: Path) -> None:
+    planted = dict.fromkeys(ENV_NAMES, "planted-by-the-pin")
+    control = _run_child(tmp_path, ENV_CHILD, guard_on=False, extra_env=planted)
+    assert control.returncode == 1 and "1 failed, 1 passed" in control.stdout  # the plant is real
+    done = _run_child(tmp_path, ENV_CHILD, extra_env=planted)
+    assert done.returncode == 0 and "2 passed" in done.stdout, done.stdout[-800:]
+
+
+def test_cf9797_the_stripped_list_is_the_expected_literal() -> None:
+    assert guard.STRIPPED_ENV == ENV_NAMES
