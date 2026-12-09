@@ -399,8 +399,14 @@ Core trading engine containing the heart of the system.
   codes keep priority): `ceil((end - start) / tf) * symbols` above `Settings.job_max_bar_symbols` (env
   `JOB_MAX_BAR_SYMBOLS`, default 50 000, range 1 to 500 000) is 422 `{"code": "job_too_large",
   "max_bar_symbols": N}` before any idempotency claim, fetch or slot (`api/services/research_size.py`). 50 000
-  is the CF-26-84 T2 limit next to a live run; 100 000 only as an explicit per-host override on a host
-  without a live run, recorded in the deploy log. The fixed 500 000 ceiling stays above it. The ML gate
+  is the CF-26-84 T2 limit next to a live run; `infra/docker-compose.yml` forwards the variable (default 50 000).
+  The api accepts 1 to 500,000; a value outside that range makes it refuse to start. The
+  operating rule is narrower (CF-26-84 T2): 50,000 or lower on a host that has, or may get,
+  a live run; up to 100,000 only on a host without a live run, recorded in the deploy log,
+  and set back to 50,000 or lower, with an api restart, before a live run is created or
+  promoted. Write a plain whole number, with no `$` and no quotes; a `${NAME}` value would
+  copy another variable into the api.
+  The fixed 500 000 ceiling stays above it. The ML gate
   (`bars` at most 10 000) and retrain (1 000 bars) are already below it and are not checked.
 - See `reports/vp2-wp2.3/synthesis-spec.md` and `Documentation/WP2.3-register.md`.
 

@@ -32,6 +32,7 @@ _SRC = {
     "optimize": "apps/api/routers/optimize.py",
     "optimizer": "packages/trading/optimizer.py",
     "compose": "infra/docker-compose.yml",
+    "claude": "packages/trading/CLAUDE.md",
 }
 
 
@@ -41,6 +42,15 @@ def _texts() -> dict[str, str]:
 
 def _section(text: str, start: str, end: str) -> str:
     return text[text.index(start) : text.index(end, text.index(start) + 1)]
+
+
+_AWK = (
+    'awk \'{n++} /^[0-9]+$/ && $1>=1 && $1<=50000 {ok=1} END{print (ok && n==1 ? "ok" : "FAIL")}\''
+)
+_CHECKS = (
+    f"$DC config --format json | jq -r '.services.api.environment.JOB_MAX_BAR_SYMBOLS' | {_AWK}",
+    f"$DC exec -T api printenv JOB_MAX_BAR_SYMBOLS | {_AWK}",
+)
 
 
 def _problems(t: dict[str, str]) -> list[str]:
@@ -58,7 +68,7 @@ def _problems(t: dict[str, str]) -> list[str]:
             if number not in text:
                 out.append(f"{name}: the number {number} is missing")
     if re.search(r"^JOB_MAX_BAR_SYMBOLS=", t["env"], re.M):
-        out.append("env: the line must stay commented while compose does not forward it")
+        out.append("env: the example line stays commented at the default")
     if f"# JOB_MAX_BAR_SYMBOLS={default}" not in t["env"] or "1 to 500000" not in t["env"]:
         out.append("env: the default or the range differs from Settings")
     budget = re.search(r'route\("POST", "optimize", (\d+)\)', t["bff"])
@@ -82,6 +92,10 @@ def _problems(t: dict[str, str]) -> list[str]:
     if not str(api_env.get("ENVIRONMENT", "")).startswith("${TRADING_ENVIRONMENT"):
         out.append("the ENVIRONMENT/TRADING_ENVIRONMENT example is no longer true in compose")
     for name, text in (("env", t["env"]), ("deploy 3.8", d38), ("brief", brief)):
+        if name == "env":  # only the exact rule sentence may name 100,000
+            text = " ".join(text.replace("\n#", "\n").split()).replace(
+                " ".join(_rule()[0].split()), ""
+            )
         bad = r"25,?000|T0 tier limit" + (r"|100,?000" if name == "env" else "")
         if re.search(bad, text) or "compose override" in text.replace(
             "Do not create a compose override file", ""
@@ -90,8 +104,20 @@ def _problems(t: dict[str, str]) -> list[str]:
     ips = re.findall(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", brief)
     if re.search(r"\.ts\.net\b|\b[A-Za-z]:\\|\\Users\\", brief) or set(ips) - {"127.0.0.1"}:
         out.append("the briefing names a tailnet host, an IPv4 address or a user path")
-    if "ABORTED_KILL_SWITCH" not in t["optimizer"] or "JOB_MAX_BAR_SYMBOLS" in t["compose"]:
-        out.append("the compose file now forwards the variable: update .env.example and 3.8")
+    forwards = [ln for ln in t["compose"].splitlines() if "JOB_MAX_BAR_SYMBOLS" in ln]
+    if (
+        len(forwards) != 1
+        or api_env.get("JOB_MAX_BAR_SYMBOLS") != f"${{JOB_MAX_BAR_SYMBOLS:-{default}}}"
+    ):
+        out.append("compose must forward the variable once, with the Settings default (CF-97-94)")
+    for (
+        ln
+    ) in s38.splitlines():  # prose or fenced: nothing but the two checks may read the environment
+        rest = ln.replace(_CHECKS[0], "").replace(_CHECKS[1], "")
+        if re.search(r"printenv|\bjq\b|\$DC config|inspect|grep|(?<![.\w])env\b", rest):
+            out.append(f"deploy 3.8: an environment reader outside the two checks: {ln[:50]}")
+    if "ABORTED_KILL_SWITCH" not in t["optimizer"]:
+        out.append("the optimizer no longer defines ABORTED_KILL_SWITCH")
     for message in (
         "The kill switch is on: backtests, optimizations and model training are refused",
         "This request is too large: the server accepts at most",
@@ -122,12 +148,16 @@ _NEEDLES = {
     "d38": """
 `JOB_MAX_BAR_SYMBOLS` bar-symbols (bars times symbols) with `422` and code `job_too_large`
 The default is **50,000** (the CF-26-84 T2 limit next to a live run); the accepted range is 1 to 500,000.
-**100,000** is planned as an explicit per-host override on a host without a live run, recorded in the deploy log. It becomes possible only when CF-97-94 adds the compose line.
-Until CF-97-94 adds the compose line, no override is possible. Do not create a compose override file for it: the api environment must come only from `infra/docker-compose.yml`, which the section 3.3 render check reads.
-prints nothing while the variable is not forwarded.
-**The compose file does not forward this variable.**
+forwards the variable to the api container as `JOB_MAX_BAR_SYMBOLS: ${JOB_MAX_BAR_SYMBOLS:-50000}`
+with no line, or an empty line, in `.env` the value is 50,000.
+A new value applies only when the api restarts, so D12 applies to that restart. Do not create a compose override file for it: the api environment must come only from `infra/docker-compose.yml`, which the section 3.3 render check reads.
+After editing `.env` and before the next compose `up` of any service (an `up` of the ui may also recreate the api when its environment changed, because the ui depends on the api), check the rendered value without printing it:
+The filter checks the limit for a host that has, or may get, a live run: 50,000. Only on a host without a live run, where a higher value of at most 100,000 is recorded in the deploy log, use `$1<=100000` instead of `$1<=50000` in both checks. Before a live run is created or promoted on that host, set the value back to 50,000 or lower, restart the api, and run both checks again with `$1<=50000`.
+so `$DC ps` shows it restarting
+**A wrong value stops the api from starting.**
+shows a validation error that names `job_max_bar_symbols`
+restart the api as the recovery sentence of the STOP item in section 3.3 does (D12 applies)
 A `.env` line reaches the api container only if the api `environment:` block in `infra/docker-compose.yml` references it as `${NAME}`. The container sees the block's key, which can differ from the `.env` name (for example `TRADING_ENVIRONMENT` in `.env` becomes `ENVIRONMENT` in the container). A `.env` line that no entry references has no effect on the api.
-`$DC exec -T api printenv JOB_MAX_BAR_SYMBOLS`
 refused with `409` and code `kill_switch_active`, by design
 `409` and code `aborted_kill_switch`; backtests and ML jobs that were already running finish
 """,  # noqa: E501
@@ -150,7 +180,9 @@ an image-looking path no longer skips it
 check the session and role before anything about the request
 A request without a valid key gets `401`
 Do not clear the switch to run or diagnose research
-Compose does not forward `JOB_MAX_BAR_SYMBOLS` from `.env`
+The limit is 50,000 bar-symbols (range 1 to 500,000).
+the api. See `deploy-fase1-minimumset.md`, section 3.8.
+Compose forwards `JOB_MAX_BAR_SYMBOLS` from `.env` with default 50,000.
 A `.env` line reaches the api container only if the api `environment:` block in `infra/docker-compose.yml` references it as `${NAME}`. The container sees the block's key, which can differ from the `.env` name (for example `TRADING_ENVIRONMENT` in `.env` becomes `ENVIRONMENT` in the container). A `.env` line that no entry references has no effect on the api.
 usually 10 to 25 s, up to a minute or more for a heavy strategy (75 s measured)
 **Empty output or any error is a FAIL**
@@ -161,14 +193,17 @@ a first timestamp younger than 24 h means part of the day was not read
 After an api recreate, extend the watch by a day.
 Record the Node image digest at deploy
 Never roll back during a live incident
-100,000 is planned as an explicit per-host override on a host without a live run, possible only when CF-97-94 adds the compose line.
 **D12:** deploy only with no live positions; the api restart orphans live runs (they are not resumed automatically).
 Part 2 section 7 (V-9737-07, and the V-9737-12 gate G1\u2013G3). Do not start the flip from this page.
 """,  # noqa: E501
     "env": """
-does not forward this variable to the api container
-(until CF-97-94 adds the compose line), so a value here has no effect and 50000 always applies. Do not create a compose override file for it. The line stays commented.
-""",  # noqa: E501
+Default 50000 (the CF-26-84 T2 limit next to a live run); accepted range 1 to 500000.
+forwards this variable to the api container with default 50000.
+Do not create a compose override file for it. The line stays commented at the default.
+""",
+    "claude": """
+`infra/docker-compose.yml` forwards the variable (default 50 000). The api accepts 1 to 500,000
+""",
 }
 _PLANTED = r"""
 brief | deploy `e62f5ae`, ==> deploy `e62f5ad`,
@@ -186,26 +221,73 @@ brief | A `.env` line that no entry references has no effect on the api. ==> A `
 brief | which can differ from the `.env` name ==> which equals the `.env` name
 brief | **D12:** deploy only with no live positions ==> **D12:** deploy at any time
 brief | Do not start the flip from this page. ==> Start the flip from this page.
-brief | 100,000 is planned as ==> 100,000 is allowed as
+brief | up to 100,000 only on a host without a live run ==> up to 500,000 only on a host without a live run
+brief | with no `$` and no quotes ==> with quotes
 brief | ## 1. R3 ==> ## 1. R3 (see https://host.tail1234.ts.net)
 brief | ## 2. What arrives ==> ## 2. What arrives (10.0.0.5)
 brief | ## 3. The flip ==> ## 3. The flip (C:\\Users\\x)
 deploy | Do not create a compose override file for it: ==> Create a compose override file for it:
 deploy | which the section 3.3 render check reads ==> which nobody reads
-deploy | It becomes possible only when CF-97-94 adds the compose line. ==> Set 25,000 on a T0 tier limit host.
+deploy | the value is 50,000. ==> the value is 50,000. Set 25,000 on a T0 tier limit host.
+deploy | set back to 50,000 or lower, with an api restart ==> kept as it is
+deploy | The api accepts 1 to 500,000 ==> The api accepts 1 to 100,000
+deploy | outside 1 to 500,000 ==> outside 1 to 100,000
+deploy | bounds 1 and 500,000 ==> bounds 1 and 100,000
+deploy | so `$DC ps` shows it restarting ==> so `$DC ps` shows it running
+deploy | $1<=50000 ==> $1<=100000
+deploy | has, or may get, a live run: 50,000. ==> has a live run: 50,000.
+deploy | set the value back to 50,000 or lower, restart the api, ==> keep the value,
+deploy | before the next compose `up` of any service ==> before any `$DC up`
+deploy | It must print `ok`. ==> It must print `ok`. Run `printenv | grep JOB_MAX`.
+deploy | It must print `ok`. ==> It must print `ok`. Run `env | grep JOB_MAX`.
+deploy | It must print `ok`. ==> It must print `ok`. Run `jq '.services.api.environment'`.
+deploy | It must print `ok`. ==> It must print `ok`. Run `$DC config | grep JOB_MAX`.
+deploy | It must print `ok`. ==> It must print `ok`. Run `docker inspect --format '{{.Config.Env}}'`.
+deploy | It must print `ok`. ==> It must print `ok`. Run `printenv JOB_MAX_BAR_SYMBOLS | awk '{print $0}'`.
+deploy | It must print `ok`. ==> It must print `ok`. Run printenv JOB_MAX_BAR_SYMBOLS now.
+deploy | It must print `ok`. ==> It must print `ok`. Run `grep JOB_MAX .env`.
+deploy | It must print `ok`. ==> It must print `ok`. Run `$DC config --quiet`.
+deploy | It must print `ok`. ==> It must print `ok`. Run `env`.
+deploy | what to know and what to record. ==> what to know and what to record.<NL>```bash<NL>env | grep JOB<NL>```
+deploy | n==1 ==> n>=1
+deploy | JOB_MAX_BAR_SYMBOLS' | awk ==> JOB_MAX_BAR_SYMBOLS' #
+deploy | so D12 applies to that restart ==> so nothing else applies
 env | Do not create a compose override file for it. ==> Create a compose override file for it.
-env | The line stays commented. ==> The line stays commented. Use 25000.
+env | Do not create a compose override file for it. ==> Set 100000 for a big host. Do not create a compose override file for it.
+env | Do not create a compose override file for it. ==> Set 100,000 for a big host. Do not create a compose override file for it.
+env | stays commented at the default. ==> stays commented. Use 25000.
 brief | `e62f5ae`, the last ==> `e62f5ae` and `abc1234`, the last
 page | measured 75 s ==> measured 7 s
 page | The dashboard waits up to 305 s ==> The dashboard waits up to 70 s
 page | `optimize.aborted_kill_switch` ==> `optimize.stopped`
 page | run research off the server ==> run research on the server
 deploy | default is **50,000** ==> default is **100,000**
-deploy | **The compose file does not forward this variable.** ==> Compose forwards this variable.
-deploy | `$DC exec -T api printenv JOB_MAX_BAR_SYMBOLS` ==> `$DC exec -T api printenv`
+deploy | **A wrong value stops the api from starting.** ==> A wrong value is ignored.
+compose | ${JOB_MAX_BAR_SYMBOLS:-50000}   # research ==> ${JOB_MAX_BAR_SYMBOLS:-100000}   # research
+compose | JOB_MAX_BAR_SYMBOLS:          ${JOB_MAX_BAR_SYMBOLS:-50000}   # research size limit (bar-symbols)<NL> ==> # gone<NL>
+compose | TRUSTED_PROXY_COUNT: ${TRUSTED_PROXY_COUNT:-1}<NL> ==> TRUSTED_PROXY_COUNT: ${TRUSTED_PROXY_COUNT:-1}<NL>      JOB_MAX_BAR_SYMBOLS: ${JOB_MAX_BAR_SYMBOLS:-100000}<NL>
+claude | a value outside that range makes it refuse to start ==> a value outside that range is clamped
+env | Write a plain whole number ==> Write any number
+deploy | printenv JOB_MAX_BAR_SYMBOLS | awk ==> printenv JOB_MAX_BAR_SYMBOLS #
+deploy | the ui depends on the api ==> the ui is independent
 env | # JOB_MAX_BAR_SYMBOLS=50000 ==> JOB_MAX_BAR_SYMBOLS=100000
 env | accepted range 1 to 500000 ==> accepted range 1 to 5000
 """  # noqa: E501
+
+
+def _rule() -> tuple[str, str, str]:
+    field = Settings.model_fields["job_max_bar_symbols"]
+    ge = next(m.ge for m in field.metadata if hasattr(m, "ge"))
+    le = next(m.le for m in field.metadata if hasattr(m, "le"))
+    rule = (
+        f"The api accepts {ge} to {le:,}; a value outside that range makes it refuse to start. "
+        f"The operating rule is narrower (CF-26-84 T2): {field.default:,} or lower on a host that "
+        "has, or may get, a live run; up to 100,000 only on a host without a live run, recorded "
+        f"in the deploy log, and set back to {field.default:,} or lower, with an api restart, "
+        "before a live run is created or promoted. Write a plain whole number, with no `$` and no "
+        "quotes; a `${NAME}` value would copy another variable into the api."
+    )
+    return rule, f"outside {ge} to {le:,}", f"bounds {ge} and {le:,}"
 
 
 def _needle_problems(t: dict[str, str]) -> list[str]:
@@ -213,12 +295,20 @@ def _needle_problems(t: dict[str, str]) -> list[str]:
         "d38": " ".join(_section(t["deploy"], "### 3.8 ", "\n---\n").split()),
         "page": " ".join(_section(t["page"], "### 4.7 ", "## 5. ").split()),
         "brief": " ".join(t["brief"].split()),
+        "claude": " ".join(t["claude"].split()),
         "env": " ".join(t["env"].replace("\n#", "\n").split()),
+    }
+    rule, outside, bounds = _rule()
+    extra = {
+        "d38": [rule, outside, bounds, *(f"`{c}`" for c in _CHECKS)],
+        "brief": [rule],
+        "env": [rule],
+        "claude": [rule],
     }
     return [
         f"{name}: {n}"
         for name, needles in _NEEDLES.items()
-        for n in needles.strip().splitlines()
+        for n in needles.strip().splitlines() + extra.get(name, [])
         if " ".join(n.split()) not in flat[name]
     ]
 
