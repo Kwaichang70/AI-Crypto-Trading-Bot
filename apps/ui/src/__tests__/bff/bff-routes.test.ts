@@ -74,6 +74,12 @@ describe("BFF table against tests/fixtures/api_routes_v1.json", () => {
     expect(budget("POST", "optimize")).toBeGreaterThanOrEqual(305_000);
   });
 
+  it("a live create and a promote have a 125 s budget (CF-97-108: a refusal answers in about 2 s, a started run may take long)", () => {
+    const budget = (m: string, p: string) => BFF_TABLE.find((r) => r.method === m && r.parts.join("/") === p)?.budgetMs;
+    expect(budget("POST", "runs")).toBe(125_000);
+    expect(budget("POST", "runs/{id}/promote-to-live")).toBe(125_000);
+  });
+
   it("only GET is allowed on emergency/*", () => {
     expect(tableKeys.filter((k) => k.includes("emergency/"))).toEqual(["GET emergency/kill-switch"]);
   });

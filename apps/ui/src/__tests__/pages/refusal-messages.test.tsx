@@ -5,7 +5,7 @@
  * touched (the controls stay behind <AdminOnly>; these suites run as an admin).
  */
 import React from "react";
-import { render, screen, waitFor, fireEvent } from "@testing-library/react";
+import { render, screen, waitFor, fireEvent, within } from "@testing-library/react";
 import type { OptimizeResponse, Strategy, StrategyListResponse } from "@/lib/types";
 
 const mockPush = jest.fn();
@@ -29,6 +29,7 @@ const m = {
   trainModel: jest.fn(),
   retrainModel: jest.fn(),
   activateModelVersion: jest.fn(),
+  promoteRun: jest.fn(),
 };
 jest.mock("@/lib/api", () => ({
   fetchStrategies: (...a: unknown[]) => m.fetchStrategies(...a),
@@ -41,16 +42,25 @@ jest.mock("@/lib/api", () => ({
   trainModel: (...a: unknown[]) => m.trainModel(...a),
   retrainModel: (...a: unknown[]) => m.retrainModel(...a),
   activateModelVersion: (...a: unknown[]) => m.activateModelVersion(...a),
+  promoteRun: (...a: unknown[]) => m.promoteRun(...a),
 }));
 
 import NewRunPage from "@/app/runs/new/page";
 import OptimizePage from "@/app/optimize/page";
 import OptimizationRunDetailPage from "@/app/optimize/[id]/page";
 import ModelsPage from "@/app/models/page";
+import { PromoteRunDialog } from "@/components/promote-run-dialog";
 
 const KILL = "The kill switch is on: backtests, optimizations and model training are refused while it is on.";
 const TOO_BIG = "This request is too large: the server accepts at most 50,000 bar-symbols (bars × symbols). Reduce the date range or the number of symbols.";
 const ABORTED = "The optimization was stopped because the kill switch was turned on. Nothing was saved. Run it again after the kill switch is cleared.";
+const RUNNING = "A large research job is finishing its current step, so the live run could not start yet. Nothing was started. Try again in a few seconds.";
+const ABORTED_LIVE = "The optimization was stopped so that a live run could start. Nothing was saved. Run it again later, or with a smaller date range or fewer symbols.";
+const REASON_TEXT: Record<string, string> = {
+  live_run_present: "A live run is active, so research is limited to 50,000 bar-symbols (bars × symbols). Reduce the date range or the number of symbols, or try again after the live run has stopped.",
+  live_run_starting: "A live run is starting, so research is limited to 50,000 bar-symbols (bars × symbols). Reduce the date range or the number of symbols, or try again in a couple of minutes.",
+  live_state_unknown: "The server could not check whether a live run is active, so research is limited to 50,000 bar-symbols (bars × symbols). Reduce the date range or the number of symbols, or try again in a couple of minutes.",
+};
 const GENERIC_409 = "Conflict — the request could not be completed due to a conflict.";
 const GENERIC_422 = "Validation error — check the request payload.";
 
@@ -60,6 +70,11 @@ const fail = (status: number, message: string, detail: unknown): Failure => ({ o
 const killSwitch = fail(409, GENERIC_409, { detail: { code: "kill_switch_active" } });
 const tooLarge = fail(422, GENERIC_422, { detail: { code: "job_too_large", max_bar_symbols: 50000 } });
 const aborted = fail(409, GENERIC_409, { detail: { code: "aborted_kill_switch" } });
+const running = fail(409, GENERIC_409, { detail: { code: "research_job_running" } });
+const abortedLive = fail(409, GENERIC_409, { detail: { code: "aborted_live_run" } });
+const tooLargeFor = (reason: unknown) => fail(422, GENERIC_422, { detail: { code: "job_too_large", max_bar_symbols: 50000, reason } });
+const REASON_CASES: [string, Failure, string][] = Object.entries(REASON_TEXT).map(([r, t]) => [`job_too_large, reason ${r}`, tooLargeFor(r), t]);
+const BAD_REASON = tooLargeFor("<b>raw server text</b>");
 const unknownCode = fail(409, GENERIC_409, { detail: { code: "something_else" } });
 const MALFORMED: Case[] = [
   ["a null body", fail(409, GENERIC_409, null)],
@@ -130,6 +145,28 @@ describe("new run (backtest)", () => {
     expect(await screen.findByText(text)).toBeInTheDocument();
   });
 
+  it.each(REASON_CASES)("%s", async (_n, response, text) => {
+    m.createRun.mockResolvedValue(response);
+    await submitNewRun();
+    expect(await screen.findByText(text)).toBeInTheDocument();
+  });
+
+  it("an unknown reason falls back to the plain job_too_large text and shows no server text", async () => {
+    m.createRun.mockResolvedValue(BAD_REASON);
+    await submitNewRun();
+    expect(await screen.findByText(TOO_BIG)).toBeInTheDocument();
+    expect(screen.queryByText(/raw server text/)).not.toBeInTheDocument();
+  });
+
+  it.each([["research_job_running", running], ["aborted_live_run", abortedLive]])(
+    "%s is not a backtest-create code: generic text",
+    async (_n, response) => {
+      m.createRun.mockResolvedValue(response);
+      await submitNewRun();
+      expect(await screen.findByText(GENERIC_409)).toBeInTheDocument();
+    },
+  );
+
   it("aborted_kill_switch is not a create-run code: generic text", async () => {
     m.createRun.mockResolvedValue(aborted);
     await submitNewRun();
@@ -158,6 +195,86 @@ describe("new run (backtest)", () => {
 });
 
 // ---------------------------------------------------------------------------
+// runs/new, live create (409 research_job_running, Retry-After 5)
+// ---------------------------------------------------------------------------
+async function submitLiveRun() {
+  render(<NewRunPage />);
+  await screen.findByRole("button", { name: /^Start Run/ });
+  fireEvent.click(screen.getByRole("radio", { name: /live/i }));
+  const start = screen.getByRole("button", { name: /^Start Run/ });
+  await waitFor(() => expect(start).toBeEnabled());
+  fireEvent.click(start);
+  const dialog = await screen.findByRole("dialog");
+  fireEvent.change(within(dialog).getByLabelText(/Live trading confirmation token/i), { target: { value: "typed-token" } });
+  fireEvent.click(within(dialog).getByRole("button", { name: "Start Live Run" }));
+  await waitFor(() => expect(m.createRun).toHaveBeenCalledTimes(1));
+}
+
+describe("new run (live)", () => {
+  it("research_job_running: says a large job is finishing a step and to try again; nothing is retried automatically", async () => {
+    m.createRun.mockResolvedValue(running);
+    await submitLiveRun();
+    expect(await screen.findByText(RUNNING)).toBeInTheDocument();
+    await new Promise((r) => setTimeout(r, 150));
+    expect(m.createRun).toHaveBeenCalledTimes(1);
+    // the one visible way to try again is the Start Run button, still enabled
+    expect(screen.getByRole("button", { name: /^Start Run/ })).toBeEnabled();
+  });
+
+  it.each([
+    ["kill_switch_active", killSwitch],
+    ["job_too_large", tooLarge],
+    ["aborted_live_run", abortedLive],
+    ...NOT_CREATE_RUN,
+  ] as Case[])("%s keeps the generic text for a live create", async (_n, response) => {
+    m.createRun.mockResolvedValue(response);
+    await submitLiveRun();
+    expect(await screen.findByText(response.error.message)).toBeInTheDocument();
+    expect(screen.queryByText(RUNNING)).not.toBeInTheDocument();
+  });
+
+  it("a paper run refused with research_job_running keeps the generic text", async () => {
+    m.createRun.mockResolvedValue(running);
+    await submitNewRun("paper");
+    expect(await screen.findByText(GENERIC_409)).toBeInTheDocument();
+    expect(screen.queryByText(RUNNING)).not.toBeInTheDocument();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// promote dialog (409 research_job_running, Retry-After 5)
+// ---------------------------------------------------------------------------
+describe("promote to live", () => {
+  async function promote(response: unknown) {
+    m.promoteRun.mockResolvedValue(response);
+    render(<PromoteRunDialog sourceRunId="33333333-3333-4333-8333-333333333333" onClose={jest.fn()} onPromoted={jest.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "Promote…" }));
+    fireEvent.change(await screen.findByLabelText(/Live trading confirmation token/i), { target: { value: "typed-token" } });
+    fireEvent.click(screen.getByRole("button", { name: "Promote" }));
+    await waitFor(() => expect(m.promoteRun).toHaveBeenCalledTimes(1));
+  }
+
+  it("research_job_running: the message, no automatic retry, the Promote… button is the single try again", async () => {
+    await promote(running);
+    expect(await screen.findByText(RUNNING)).toBeInTheDocument();
+    await new Promise((r) => setTimeout(r, 150));
+    expect(m.promoteRun).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "Promote…" })).toBeEnabled();
+  });
+
+  it.each([
+    ["kill_switch_active", killSwitch],
+    ["job_too_large", tooLarge],
+    ["aborted_live_run", abortedLive],
+    ...NOT_CREATE_RUN,
+  ] as Case[])("%s keeps the generic text", async (_n, response) => {
+    await promote(response);
+    expect(await screen.findByText(response.error.message)).toBeInTheDocument();
+    expect(screen.queryByText(RUNNING)).not.toBeInTheDocument();
+  });
+});
+
+// ---------------------------------------------------------------------------
 // optimize page: runOptimization (error phase) and its Launch Run
 // ---------------------------------------------------------------------------
 async function submitOptimization() {
@@ -182,6 +299,25 @@ describe("optimize page: Run Optimization", () => {
     m.runOptimization.mockResolvedValue(response);
     await submitOptimization();
     expect(await screen.findByText(text)).toBeInTheDocument();
+  });
+
+  it("aborted_live_run is shown distinctly from aborted_kill_switch", async () => {
+    m.runOptimization.mockResolvedValue(abortedLive);
+    await submitOptimization();
+    expect(await screen.findByText(ABORTED_LIVE)).toBeInTheDocument();
+    expect(screen.queryByText(ABORTED)).not.toBeInTheDocument();
+  });
+
+  it.each(REASON_CASES)("%s", async (_n, response, text) => {
+    m.runOptimization.mockResolvedValue(response);
+    await submitOptimization();
+    expect(await screen.findByText(text)).toBeInTheDocument();
+  });
+
+  it("research_job_running is not an optimize code: generic text", async () => {
+    m.runOptimization.mockResolvedValue(running);
+    await submitOptimization();
+    expect(await screen.findByText(GENERIC_409)).toBeInTheDocument();
   });
 
   it("an unknown code keeps the generic message", async () => {

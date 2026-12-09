@@ -266,6 +266,26 @@ describe("upstream outcomes", () => {
     expect(JSON.stringify((console.warn as jest.Mock).mock.calls)).toContain("bff.upstream_rate_limited");
   });
 
+  // CF-97-101 / CF-97-108: the refusals reach the browser with the same status, the same body and, for
+  // research_job_running, Retry-After: 5 (RESPONSE_ALLOW passes retry-after for any status).
+  it.each([
+    ["live create", ["runs"], 409, { detail: { code: "research_job_running" } }, "5"],
+    ["promote", ["runs", UUID, "promote-to-live"], 409, { detail: { code: "research_job_running" } }, "5"],
+    ["optimize aborted for a live run", ["optimize"], 409, { detail: { code: "aborted_live_run" } }, null],
+    ["backtest too large with a reason", ["runs"], 422, { detail: { code: "job_too_large", max_bar_symbols: 50000, reason: "live_run_present" } }, null],
+    ["optimize too large with a reason", ["optimize"], 422, { detail: { code: "job_too_large", max_bar_symbols: 50000, reason: "live_state_unknown" } }, null],
+  ] as const)("the %s refusal passes through unchanged", async (_n, segments, status, body, retryAfter) => {
+    reply = (_req, res) => {
+      res.writeHead(status, { ...JSON_HDR, ...(retryAfter ? { "retry-after": retryAfter } : {}) });
+      res.end(JSON.stringify(body));
+    };
+    const res = await call("POST", [...segments], { headers: JSON_HDR, body: "{}" });
+    expect(res.status).toBe(status);
+    expect(res.headers.get("retry-after")).toBe(retryAfter);
+    expect(await res.json()).toEqual(body);
+    expect(seen).toHaveLength(1);
+  });
+
   it.each([403, 404, 409, 422, 500, 503])("an upstream %i and its body pass through", async (status) => {
     reply = (_req, res) => { res.writeHead(status, JSON_HDR); res.end(`{"detail":"${status}"}`); };
     const res = await call("GET", ["runs"]);

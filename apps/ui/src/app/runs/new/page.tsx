@@ -389,8 +389,10 @@ function NewRunInner() {
 
       // Every other code (403, kill_switch_active 409, WP1.3a 422, 400/502/5xx)
       // keeps the key (SY-70-19) and falls through to the existing panel.
-      // CF-97-80: only a backtest is refused by the research guards; paper/live keep the generic text.
-      const refusal = body.mode === "backtest" ? describeRefusal(result.error.detail, ["kill_switch_active", "job_too_large"]) : undefined;
+      // CF-97-80: only a backtest is refused by the research guards; paper keeps the generic text.
+      // CF-97-108: a live create can be refused (409, Retry-After 5) while a large research job finishes a step.
+      const accepts = body.mode === "backtest" ? (["kill_switch_active", "job_too_large"] as const) : body.mode === "live" ? (["research_job_running"] as const) : [];
+      const refusal = describeRefusal(result.error.detail, accepts);
       setSubmitError(refusal ?? result.error.message);
       setSubmitErrorDetail(result.error.detail);
     } finally {
