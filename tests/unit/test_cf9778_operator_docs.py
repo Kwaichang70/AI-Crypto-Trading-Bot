@@ -178,7 +178,7 @@ a viewer account is read-only
 the stop-run route has a bucket of its own
 an image-looking path no longer skips it
 check the session and role before anything about the request
-A request without a valid key gets `401`
+So any script or tool that used the API without a key breaks
 Do not clear the switch to run or diagnose research
 The limit is 50,000 bar-symbols (range 1 to 500,000).
 the api. See `deploy-fase1-minimumset.md`, section 3.8.

@@ -166,8 +166,8 @@ Revert only the two `:?` lines in `infra/docker-compose.yml`: delete the `ui` `A
 
 Operator-visible behaviour change, to announce before the deploy:
 
-- **Every request to `/api/v1/*` needs the key from now on** (`X-API-Key`; the admin routes also need `X-Admin-Key`). A request without a valid key gets `401`. This includes any script, bookmark or tool on a tailnet device that used the API without a key. The dashboard is unaffected: its server code sends the key.
-- `/health` and `/metrics` stay open (the container healthchecks and Prometheus need no key).
+- Every `/api/v1/*` request needs the key (401 without it), except `/api/v1/metrics` (also answered 404 by Caddy); `/health` and `/metrics` stay open. Send the key as `X-API-Key`. The admin routes need `X-Admin-Key` (401 without it, 403 with a wrong one): the two kill-switch routes need it instead of `X-API-Key`; resume and entries-latch/clear need both. A path that matches no route answers 404. Any script, bookmark or tool on a tailnet device that used the API without a key now gets `401`. The dashboard is unaffected: its server code sends the key.
+- `/health` and `/metrics` stay open because the container healthchecks and Prometheus need no key.
 - The operator fallback is `dashboard-cannot-stop-a-run.md`. Keep both keys outside the server.
 - The api restart orphans live runs: D12, deploy only with no live positions.
 
