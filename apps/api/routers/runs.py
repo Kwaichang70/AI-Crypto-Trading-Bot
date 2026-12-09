@@ -56,7 +56,7 @@ from api.db.models import (
 from api.db.research_tx import apply_timeouts, classify_timeout
 from api.db.session import get_db
 from api.deps import require_admin
-from api.services import admission, egress_budget, spawn_hooks
+from api.services import admission, egress_budget, live_presence, spawn_hooks
 from api.services.idempotency import (
     CREATE_ENDPOINT,
     PROMOTE_ENDPOINT,
@@ -925,6 +925,7 @@ async def create_run(
 
     # Additional validation for backtest mode
     is_backtest = body.mode == "backtest"
+    _job_size = 0  # bar-symbols of a backtest (CF-97-101: recorded by try_acquire)
     if is_backtest:
         if body.backtest_start is None or body.backtest_end is None:
             raise HTTPException(
@@ -944,7 +945,7 @@ async def create_run(
             timeframe=TimeFrame(str(body.timeframe)),
             n_symbols=len(body.symbols),
         )
-        check_job_size(  # CF-97-32 (UQ-97-7): the configured per-server cap, same place
+        _job_size = await check_job_size(  # CF-97-32 (UQ-97-7): the configured per-server cap
             kind="backtest",
             start=body.backtest_start,
             end=body.backtest_end,
@@ -1140,10 +1141,17 @@ async def create_run(
                 },
             )
 
+    # CF-97-101: a live create yields (409) while a research job above 50,000 holds the slot.
+    # Directly before the egress reservation: a refused attempt must reserve nothing.
+    if body.mode == "live" and not live_presence.live_begin(str(_claim.claimed_run_id), "live"):
+        await store.fail(key=_idempotency_key, claimed_run_id=_claim.claimed_run_id)
+        raise HTTPException(409, {"code": "research_job_running"}, {"Retry-After": "5"})
+
     # CF-97-03 P7b: the egress cap of a NEW paper/live run (after Owned; the claim is failed first).
     if body.mode in ("paper", "live") and not egress_budget.reserve_new_run(
         _claim.claimed_run_id, str(body.mode), body.symbols, body.timeframe
     ):
+        live_presence.live_abort(str(_claim.claimed_run_id))  # no intent left by a refusal
         await store.fail(key=_idempotency_key, claimed_run_id=_claim.claimed_run_id)
         raise HTTPException(status.HTTP_409_CONFLICT, {"code": "egress_budget_exceeded"})
 
@@ -1236,7 +1244,7 @@ async def create_run(
     lease: admission.Releasable
     if is_backtest:
         try:
-            lease = admission.try_acquire("backtest")
+            lease = admission.try_acquire("backtest", size=_job_size)
         except admission.AdmissionRefused:
             await store.fail(key=_idempotency_key, claimed_run_id=run_id)
             raise
@@ -1531,6 +1539,7 @@ async def create_run(
             log.info("runs.live_engine_task_created", run_id=str(run_id))
 
     except OwnershipLost as _ownership_lost_exc:
+        live_presence.live_abort(str(run_id))
         # WP7.0 (SY-70-08/G-2): a stale reclaim by another request won
         # the race for this key between our claim and our completion
         # attempt. Roll back the run row (and any live audit row) --
@@ -1549,6 +1558,7 @@ async def create_run(
         ) from _ownership_lost_exc
 
     except BaseException as exc:
+        live_presence.live_abort(str(run_id))
         # WP7.0 (SY-70-09/G-12): roll back FIRST -- this releases any row
         # lock store.complete() may have taken -- THEN mark the claim
         # failed in a dedicated session so a retry can reclaim it once
@@ -3158,9 +3168,16 @@ async def promote_to_live(
     # CF-97-03 P7b: a promote starts a NEW live engine, so it counts against the egress cap.
     _egress_symbols = source_run.config.get("symbols", [])  # one value for the check AND the hook
     _egress_timeframe = source_run.config.get("timeframe")  # no default: unresolved -> refused
+    # CF-97-101: as in create_run, directly before the egress reservation (aborted in the except
+    # branches, consumed at the spawn).
+    if not live_presence.live_begin(str(_claim.claimed_run_id), "promote"):
+        await store.fail(key=_idempotency_key, claimed_run_id=_claim.claimed_run_id)
+        raise HTTPException(409, {"code": "research_job_running"}, {"Retry-After": "5"})
+
     if not egress_budget.reserve_new_run(
         _claim.claimed_run_id, "live", _egress_symbols, _egress_timeframe
     ):
+        live_presence.live_abort(str(_claim.claimed_run_id))  # no intent left by a refusal
         await store.fail(key=_idempotency_key, claimed_run_id=_claim.claimed_run_id)
         raise HTTPException(status.HTTP_409_CONFLICT, {"code": "egress_budget_exceeded"})
 
@@ -3302,6 +3319,7 @@ async def promote_to_live(
         )
 
     except OwnershipLost as _ownership_lost_exc:
+        live_presence.live_abort(str(new_run_id))
         # WP7.0 (SY-70-08/G-2): a stale reclaim by another request won
         # the race for this key -- roll back (the audit SAVEPOINT and the
         # live run row are both undone; neither is durable and no engine
@@ -3318,6 +3336,7 @@ async def promote_to_live(
         ) from _ownership_lost_exc
 
     except BaseException:
+        live_presence.live_abort(str(new_run_id))
         # WP7.0 (SY-70-09/G-12): roll back FIRST, then mark the claim
         # failed in a dedicated session so a retry can reclaim it once
         # stale. store.fail() never raises.

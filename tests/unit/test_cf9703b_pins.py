@@ -158,7 +158,8 @@ def test_pin2_run_orchestrator_names_only_the_spawn_hook() -> None:
 
 _HOOK_CALLS = {
     "egress_budget.register", "egress_budget.unregister", "task.add_done_callback", "_log.error",
-    "str", "list", "on_run_ended",
+    "str", "list", "on_run_ended", "live_presence.register_hosted",
+    "live_presence.unregister_hosted",
 }  # fmt: skip
 
 

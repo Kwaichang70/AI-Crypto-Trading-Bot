@@ -120,7 +120,7 @@ async def test_the_run_stops_before_the_next_combination_and_returns_nothing(
     assert seen == ["opt-0", "opt-1"]  # polled before combination 3, so it never started
     (event,) = [e for e in logs if e["event"] == "optimizer.aborted"]
     assert (event["reason"], event["next_index"], event["completed"]) == (
-        "aborted_kill_switch",
+        "stop_requested",
         3,
         2,
     )
@@ -129,7 +129,7 @@ async def test_the_run_stops_before_the_next_combination_and_returns_nothing(
         "component": "parameter_optimizer",
         "strategy": "MACrossoverStrategy",
         "total_combinations": 4,
-        "reason": "aborted_kill_switch",
+        "reason": "stop_requested",
         "next_index": 3,
         "completed": 2,
         "log_level": "warning",

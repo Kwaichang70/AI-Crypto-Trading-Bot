@@ -63,6 +63,7 @@ from api.config import get_settings, register_settings_secrets, warn_ignored_cos
 from api.prometheus import setup_prometheus
 from api.rate_limit import setup_rate_limiting
 from api.services import egress_budget
+from api.services.research_size import log_override_armed
 from common.logging import configure_logging, exc_log_fields
 from common.metrics import metrics
 
@@ -206,6 +207,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     container = AppContainer(settings=settings)
     app.state.container = container
     log.info("container.created")
+    log_override_armed()  # CF-97-101: the raised research limit is visible at startup
 
     # Store boot timestamp on app state so /health can report uptime.
     app.state.started_at = time.monotonic()

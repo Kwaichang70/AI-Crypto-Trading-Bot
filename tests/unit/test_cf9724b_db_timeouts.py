@@ -270,6 +270,7 @@ def test_only_the_four_research_sites_use_the_helper_and_no_one_else_sets_limits
         "apps/api/routers/optimize.py",
         "apps/api/services/idempotency.py",
         "apps/api/services/retention.py",
+        "apps/api/services/research_size.py",  # CF-97-101: the live-state read (2 s / 1 s)
     }
     for p in _py_files():
         t = p.read_text()

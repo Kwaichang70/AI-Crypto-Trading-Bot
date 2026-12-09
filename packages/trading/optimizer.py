@@ -322,7 +322,7 @@ class ParameterOptimizer:
         if self._stop_when is not None and self._stop_when():
             self._log.warning(
                 "optimizer.aborted",
-                reason=ABORTED_KILL_SWITCH,
+                reason="stop_requested",
                 next_index=idx + 1,
                 completed=completed,
             )

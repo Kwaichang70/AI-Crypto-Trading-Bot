@@ -31,7 +31,7 @@ from api.db import get_db
 from api.db.models import OptimizationEntryORM, OptimizationRunORM
 from api.db.research_tx import apply_timeouts, classify_timeout
 from api.schemas import CostProfileSummary
-from api.services import admission, kill_switch
+from api.services import admission, kill_switch, live_presence
 from api.services.cost_profiles import (
     bar_alignment_http_error,
     check_backtest_request_bounds,
@@ -491,7 +491,7 @@ async def run_optimization(
         timeframe=timeframe,
         n_symbols=len(body.symbols),
     )
-    check_job_size(  # CF-97-32 (UQ-97-7): the configured per-server cap, same place
+    _job_size = await check_job_size(  # CF-97-32 (UQ-97-7): the per-server cap, same place
         kind="optimize",
         start=body.backtest_start,
         end=body.backtest_end,
@@ -500,7 +500,7 @@ async def run_optimization(
     )
 
     # CF-97-03 (P7a): one research slot per process (refuse-only); no claim exists here.
-    lease = admission.try_acquire("optimize")
+    lease = admission.try_acquire("optimize", size=_job_size)
     try:
         # WP2.3 (SY-23-14, SEC-01): read ``now`` ONCE, BEFORE the fetch (see create_run).
         bar_window_now = _runs_router._window_now()
@@ -532,7 +532,9 @@ async def run_optimization(
                 enable_circuit_breaker=BACKTEST_CIRCUIT_BREAKER_DEFAULT,
                 # CF-97-76: stop between combinations once the kill switch is latched; the
                 # check is fail-closed (an unloaded latch state also stops the run).
-                stop_when=kill_switch.is_active,
+                # CF-97-101: a large job also yields at its next combination to a live run.
+                stop_when=lambda: kill_switch.is_active()
+                or (_job_size > live_presence.LIVE_FLOOR and live_presence.blocks_large_research()),
             )
         except ExitConfigError as exc:
             # Defence in depth: ParameterOptimizer.__init__ also validates.
@@ -576,10 +578,14 @@ async def run_optimization(
         except OptimizationAborted as exc:
             # CF-97-76: nothing was added to the session (persistence happens only after a
             # complete run), so no row exists; the lease is released by the ``finally`` below.
-            log.warning("optimize.aborted_kill_switch", code=exc.code)
+            _code = exc.code if kill_switch.is_active() else "aborted_live_run"  # D-115: truthful
+            if _code == exc.code:
+                log.warning("optimize.aborted_kill_switch", code=_code)
+            else:
+                log.warning("optimize.aborted_live_run", code=_code)
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail={"code": exc.code},
+                detail={"code": _code},
             ) from exc
 
         # Step 3: Build response entry list

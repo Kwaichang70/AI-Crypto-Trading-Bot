@@ -21,7 +21,7 @@ from sqlalchemy import event
 from sqlalchemy.engine.interfaces import DBAPIConnection
 from sqlalchemy.pool import ConnectionPoolEntry, Pool, PoolProxiedConnection
 
-from api.services import kill_switch
+from api.services import kill_switch, live_presence
 from common.logging import exc_log_fields
 from common.metrics import metrics
 
@@ -54,6 +54,21 @@ class KillSwitchRefused(AdmissionRefused):
 
     def __init__(self) -> None:
         HTTPException.__init__(self, 409, {"code": "kill_switch_active"})
+
+
+class ResearchLimitRefused(AdmissionRefused):
+    """CF-97-101: 422 ``job_too_large`` at the live floor, closed ``reason``, no ``Retry-After``."""
+
+    def __init__(self, reason: str) -> None:
+        HTTPException.__init__(
+            self,
+            422,
+            {
+                "code": "job_too_large",
+                "max_bar_symbols": live_presence.LIVE_FLOOR,
+                "reason": reason,
+            },
+        )
 
 
 class Lease:
@@ -91,6 +106,7 @@ class Lease:
         if not self.open:
             return
         self.open = False
+        live_presence.clear_research(self)
         if self.timer is not None:
             self.timer.cancel()
         if _held is self:
@@ -156,8 +172,11 @@ def _install_pool_timing() -> None:
         _log.error("admission.pool_timing_unavailable")
 
 
-def try_acquire(kind: Kind) -> Lease:
-    """Take the slot or raise ``AdmissionRefused``; synchronous (no await between test and set)."""
+def try_acquire(kind: Kind, size: int = 0) -> Lease:
+    """Take the slot or raise ``AdmissionRefused``; synchronous (no await between test and set).
+
+    ``size`` (backtest, optimize) is recorded for the live interlock (CF-97-101).
+    """
     global _held
     _refuse_if_kill_switch(kind)
     if _held is not None and _held.open and not _leaked():
@@ -165,12 +184,19 @@ def try_acquire(kind: Kind) -> Lease:
     if _held is not None:  # a closed lease left in the slot: inconsistent, fail closed
         _log.error("admission.state_inconsistent")
         _refuse(kind)
+    if size > live_presence.LIVE_FLOOR and (why := live_presence.reason()) is not None:
+        metrics.increment("research_refused_total", labels={"code": "job_too_large", "kind": kind})
+        metrics.increment("research_limit_clamped_total", labels={"kind": kind, "reason": why})
+        _log.warning("research.limit_clamped", kind=kind, size=size, reason=why)
+        raise ResearchLimitRefused(why)
     if not _pool_ready:
         _install_pool_timing()
     metrics.gauge("admission_slot_held", 1.0)  # CF-97-31: before the slot, so a failure leaks none
     lease = Lease(kind, asyncio.current_task())
     lease.token = _IN_RESEARCH.set(True)
     _held = lease
+    if size:
+        live_presence.set_research(size, lease)
     return lease
 
 

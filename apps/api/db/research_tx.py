@@ -25,7 +25,15 @@ _STATES: Final = ("57014", "55P03", "25P03")  # statement timeout/cancel, lock t
 _SET: Final = text(
     "SELECT set_config('statement_timeout', :s, true), set_config('lock_timeout', :l, true)"
 )
+# CF-97-101: the live-state read of a large research request: its own session, 2 s / 1 s.
+_SET_SHORT: Final = text(
+    "SELECT set_config('statement_timeout', '2s', true), set_config('lock_timeout', '1s', true)"
+)
 _log = structlog.get_logger("research_tx")
+
+
+async def apply_short_timeouts(session: AsyncSession) -> None:
+    await session.execute(_SET_SHORT)
 
 
 async def apply_timeouts(session: AsyncSession) -> None:

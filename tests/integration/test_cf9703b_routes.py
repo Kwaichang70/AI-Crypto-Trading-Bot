@@ -28,6 +28,7 @@ from api.config import get_settings
 from api.schemas import RunCreateRequest
 from api.services import (
     admission,
+    live_presence,
 )
 from api.services import (
     egress_budget as eb,
@@ -497,3 +498,85 @@ async def test_create_run_refuses_over_the_cap_and_reserves_then_consumes_under_
     await asyncio.sleep(0)
     runs_module._RUN_TASKS.clear()
     assert started == [str(run.id)] and set(eb._weights) == {"other"}
+
+
+# --------------------------------------------------------------------------------------------
+# CF-97-101 r2 (SE-97101-09): a refused live attempt reserves no egress and leaves no intent
+# --------------------------------------------------------------------------------------------
+async def test_refused_live_creates_reserve_no_egress_and_the_retry_after_the_job_succeeds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for k, v in (
+        ("ENABLE_LIVE_TRADING", "true"),
+        ("EXCHANGE_API_KEY", "k" * 12),
+        ("EXCHANGE_API_SECRET", "s" * 12),
+        ("LIVE_TRADING_CONFIRM_TOKEN", "t" * 12),
+    ):
+        monkeypatch.setenv(k, v)
+    get_settings.cache_clear()
+    _kill_switch.reset_state_for_tests()
+    live_presence._reset_for_tests()
+    monkeypatch.setattr(runs_module, "_reject_live_context_consumer", MagicMock())
+    monkeypatch.setattr("api.services.audit_log.record_audit_event", AsyncMock())
+    stop, started = asyncio.Event(), []
+
+    async def engine(**kw: Any) -> None:
+        started.append(kw["run_id_str"])
+        await stop.wait()
+
+    monkeypatch.setattr(runs_module, "_run_live_engine", engine)
+    db, store = AsyncMock(), InMemoryIdempotencyStore(stale_after_seconds=240.0)
+    db.add, db.add_all = MagicMock(), MagicMock()
+
+    async def create(key: uuid.UUID) -> Any:
+        params = {"lookback": 20, "trend_sma_period": 20, **_CONFIG["bracket_config"]}
+        body = RunCreateRequest.model_validate(
+            {"strategyName": "momentum_breakout", "mode": "live", "initialCapital": "10000",
+             "strategyParams": params, "symbols": ["A/USDT", "B/USDT"], "timeframe": "1m"}
+        )  # fmt: skip
+        return await runs_module.create_run(
+            body=body, db=db,
+            request=Request({"type": "http", "method": "POST", "path": "/", "headers": []}),
+            response=Response(), store=store, x_live_confirm_token="t" * 12,
+            idempotency_key=str(key),
+        )  # fmt: skip
+
+    lease, same = admission.try_acquire("backtest", size=60_000), uuid.uuid4()
+    for key in [same] * 5 + [uuid.uuid4() for _ in range(5)]:  # 10 refused attempts
+        with pytest.raises(HTTPException) as err:
+            await create(key)
+        assert (err.value.status_code, err.value.detail, err.value.headers) == (
+            409, {"code": "research_job_running"}, {"Retry-After": "5"},
+        )  # fmt: skip
+    assert eb._reserved == {} and live_presence._intent == {}  # nothing stacked, nothing left
+    assert store.row(same).status == "failed"  # type: ignore[union-attr]
+    lease.release()
+    run = await create(same)  # the job ended: the same key now gets its run
+    assert eb._reserved == {} and live_presence._intent == {}  # both consumed at the spawn
+    eb._weights["other"] = ("kraken", 19.0)  # now the egress cap refuses (19 + 2 > 20)
+    with pytest.raises(HTTPException) as err:
+        await create(uuid.uuid4())
+    assert err.value.detail == {"code": "egress_budget_exceeded"} and live_presence._intent == {}
+    stop.set()
+    await asyncio.gather(*runs_module._RUN_TASKS.values(), return_exceptions=True)
+    await asyncio.sleep(0)
+    runs_module._RUN_TASKS.clear()
+    assert started == [str(run.id)]
+
+
+async def test_refused_promotes_reserve_no_egress_and_an_egress_refusal_leaves_no_intent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    live_presence._reset_for_tests()
+    lease = admission.try_acquire("backtest", size=60_000)
+    for _ in range(5):  # five refused attempts, a new key each
+        err, store, key = await _promote(monkeypatch, {**_CONFIG, "timeframe": "1m"})
+        assert (err.status_code, err.detail) == (409, {"code": "research_job_running"})
+        assert store.row(key).status == "failed"
+    assert eb._reserved == {} and live_presence._intent == {}  # nothing stacked, nothing left
+    lease.release()
+    eb._weights["other"] = ("kraken", 19.0)
+    err, *_ = await _promote(
+        monkeypatch, {**_CONFIG, "timeframe": "1m", "symbols": ["A/USDT", "B/USDT"]}
+    )
+    assert err.detail == {"code": "egress_budget_exceeded"} and live_presence._intent == {}

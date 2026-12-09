@@ -7,6 +7,7 @@ safety paths never consult it.
 from __future__ import annotations
 
 import ast
+import asyncio
 from collections.abc import Generator, Iterator
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -100,8 +101,10 @@ def test_s_the_size_matches_the_existing_hard_bound_at_its_edge() -> None:
 
 
 def _check(hours: int = 24, n: int = 1, kind: str = "backtest") -> None:
-    research_size.check_job_size(
-        kind=kind, start=_T0, end=_T0 + timedelta(hours=hours), timeframe=_H, n_symbols=n
+    asyncio.run(  # check_job_size is async since CF-97-101
+        research_size.check_job_size(
+            kind=kind, start=_T0, end=_T0 + timedelta(hours=hours), timeframe=_H, n_symbols=n
+        )
     )
 
 
@@ -215,8 +218,10 @@ def test_v_the_limit_is_named_only_by_the_two_research_entry_points() -> None:
     }
     assert named == {
         "apps/api/config.py",
+        "apps/api/main.py",  # CF-97-101: the startup line
         "apps/api/routers/optimize.py",
         "apps/api/routers/runs.py",
+        "apps/api/services/live_presence.py",  # CF-97-101: docstring only (one-way import note)
         "apps/api/services/research_size.py",
     }
     for rel in ("apps/api/routers/runs.py", "apps/api/routers/optimize.py"):
