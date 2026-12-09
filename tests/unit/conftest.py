@@ -10,14 +10,15 @@ Two layers, both autouse:
 * the engine the application builds (``api.db.session``) gets an ``async_creator`` that refuses
   every connection with ``ConnectionRefusedError``, the error a closed port gave before, so the
   lifespan degrades exactly as it did, without a socket;
-* ``socket.connect`` / ``connect_ex`` / ``getaddrinfo`` and ``Engine.__init__`` are guarded. A
-  forbidden attempt raises, is recorded, and FAILS the test at teardown even if the code under test
-  swallows the exception. Database ports are never allowed, not even for the allow-lists below.
+* ``socket.connect`` / ``connect_ex``, the name lookups (``getaddrinfo``, ``gethostbyname``,
+  ``gethostbyname_ex``) and ``Engine.__init__`` are guarded. A forbidden attempt raises, is
+  recorded, and FAILS the test at teardown even if the code under test swallows the exception.
+  Database ports are never allowed, not even for the allow-lists below.
 
-Known limits (SE-9786-02, SE-9797-02): subprocesses, raw ``_socket``, UDP and ``gethostbyname`` are
-not guarded; the guard exists only while a test's fixture is active, so a connect at import time or
-from a thread between tests is not seen; and a ``get_settings()`` call at import time caches values
-read before the fixture strips the environment (the fixture clears that cache for every test).
+Known limits (SE-9786-02, SE-9797-02): subprocesses, raw ``_socket`` and UDP are not guarded; the
+guard exists only while a test's fixture is active, so a connect at import time or from a thread
+between tests is not seen; and a ``get_settings()`` call at import time caches values read before
+the fixture strips the environment (the fixture clears that cache for every test).
 """
 
 from __future__ import annotations
@@ -32,7 +33,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from pydantic_settings import BaseSettings
+from pydantic_settings.sources import DotEnvSettingsSource
 from sqlalchemy.engine import base as engine_base
 
 DB_PORTS = frozenset({1433, 3306, 5432, 5433, 6379, 6432, 27017, 55432})  # 55432: scratch cluster
@@ -121,6 +122,7 @@ def _check_address(address: object) -> None:
 
 
 def _is_name(host: object) -> bool:
+    host = os.fsdecode(host) if isinstance(host, bytes) else host
     if not isinstance(host, str) or host in LOOPBACK:
         return False
     try:
@@ -145,12 +147,6 @@ def _file_key(path: Path) -> str:
     return path.relative_to(UNIT_DIR).as_posix() if UNIT_DIR in path.parents else str(path)
 
 
-def _settings_classes(base: type = BaseSettings) -> Iterator[type]:
-    for sub in base.__subclasses__():
-        yield sub
-        yield from _settings_classes(sub)
-
-
 @contextlib.contextmanager
 def engine_allowed() -> Iterator[None]:
     STATE.engine_ok += 1
@@ -171,9 +167,8 @@ def _hermetic_unit_harness(request: pytest.FixtureRequest, monkeypatch: pytest.M
 
     for name in STRIPPED_ENV:
         monkeypatch.delenv(name, raising=False)
-    for cls in _settings_classes():  # no .env or .env.local reaches a Settings class
-        if cls.model_config.get("env_file"):
-            monkeypatch.setitem(cls.model_config, "env_file", None)
+    # no .env reaches any Settings class, however late it is defined or whatever ``_env_file`` says
+    monkeypatch.setattr(DotEnvSettingsSource, "_read_env_files", lambda self: {})
     get_settings.cache_clear()
     STATE.violations = []
     STATE.served = set()

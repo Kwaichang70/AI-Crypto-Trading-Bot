@@ -428,3 +428,82 @@ def test_cf9799_the_other_host_lookups_are_refused_for_names_only(name: str) -> 
         lookup("api.example.invalid")
     assert "api.example.invalid" in _consume()[0]
     assert lookup("localhost") and lookup("127.0.0.1") and _consume() == []
+
+
+# ---------------------------------------------------------------------------
+# CF-97-107
+# ---------------------------------------------------------------------------
+CLEAR_HOOK = """
+import pytest
+from api.config import get_settings
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_teardown(item):
+    yield
+    assert not get_settings.cache_info().currsize, "stale Settings left after the test"
+"""
+
+
+def test_cf97107_the_settings_cache_is_cleared_when_each_test_ends(tmp_path: Path) -> None:
+    fill = "def test_fill():\n    from api.config import get_settings\n\n    get_settings()\n"
+    done = _run_child(tmp_path, fill, files={"conftest.py": CLEAR_HOOK})
+    assert done.returncode == 0 and "1 passed" in done.stdout, done.stdout[-800:]
+
+
+def test_cf97107_an_abstract_postgres_name_is_refused_and_a_plain_abstract_name_passes() -> None:
+    with socket.socket(socket.AF_UNIX) as sock, pytest.raises(guard.HermeticityViolation):
+        sock.connect("\0/run/postgresql/.s.PGSQL.5432")  # the raw check runs before realpath
+    assert len(_consume()) == 1
+    with socket.socket(socket.AF_UNIX) as sock, pytest.raises(OSError) as err:
+        sock.connect("\0plain-name")  # realpath may raise ValueError: the guard lets this through
+    assert not isinstance(err.value, guard.HermeticityViolation) and _consume() == []
+
+
+def test_cf97107_a_bytes_host_name_is_refused_and_recorded() -> None:
+    with pytest.raises(guard.HermeticityViolation):
+        socket.getaddrinfo(b"api.example.invalid", 443)
+    assert "api.example.invalid" in _consume()[0]
+    assert socket.getaddrinfo(b"localhost", 80) and socket.getaddrinfo(b"127.0.0.1", 80)
+    assert _consume() == []
+
+
+LATE_CHILD = """
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Plain(BaseSettings):
+    log_level: str = "INFO"
+
+
+def test_a_late_class_and_an_explicit_env_file_never_read_dot_env():
+    class Late(Plain):
+        model_config = SettingsConfigDict(env_file=".env")
+
+    assert Late().log_level == "INFO"
+    assert Plain(_env_file=".env").log_level == "INFO"
+"""
+
+
+def test_cf97107_a_late_class_and_an_explicit_env_file_never_read_dot_env(tmp_path: Path) -> None:
+    files = {".env": "LOG_LEVEL=planted\n"}  # only ever under the child's tmp_path cwd
+    control = _run_child(tmp_path, LATE_CHILD, guard_on=False, files=files)
+    assert control.returncode == 1, "the planted file must be read without the guard"
+    done = _run_child(tmp_path, LATE_CHILD, files=files)
+    assert done.returncode == 0 and "1 passed" in done.stdout, done.stdout[-800:]
+
+
+KEY_CHILD = """
+from pathlib import Path
+
+from tests.unit import conftest as guard
+
+
+def test_a_file_outside_tests_unit_is_keyed_by_its_full_path():
+    assert Path(guard.STATE.file) == Path(__file__)
+"""
+
+
+def test_cf97107_the_fixture_keys_the_allow_lists_with_file_key(tmp_path: Path) -> None:
+    done = _run_child(tmp_path, KEY_CHILD)
+    assert done.returncode == 0 and "1 passed" in done.stdout, done.stdout[-800:]
