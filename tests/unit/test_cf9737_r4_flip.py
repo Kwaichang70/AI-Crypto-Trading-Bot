@@ -446,7 +446,6 @@ api-key-auth-switch.md | ## 10. Rotating | restarts the same tree; both lines ex
 caddy-metrics-block.md | ## 2. Verify | recreates caddy only, no tree is synced
 cf2401-live-context.md | ## 6. Shadow evidence | prose about the log level, no tree is deployed
 cf2401-live-context.md | ## 9. Boot and shutdown | prose about stop semantics
-deploy-fase1-minimumset.md | ### 3.8 | prose: only the rule sentence says "up to"; no up command
 deploy-fase1-minimumset.md | ### 3.3 Environment | the STOP item itself (its recovery sentence)
 deploy-fase1-minimumset.md | ### 6.2 Procedure | rollback to the previous tree
 deploy-fase1-minimumset.md | ### 10.10 Rollback note | rollback to the previous tree
@@ -555,7 +554,7 @@ class TestComposeUpInventory:
         texts[name] = text[:end] + plant + text[end:]
         assert _compose_up_problems(texts) != []
 
-    def test_deploy_3_8_has_only_the_rule_sentence_as_an_up_match(self) -> None:
+    def test_deploy_3_8_has_no_up_match(self) -> None:
         text = _runbook_texts()["docs/runbooks/deploy-fase1-minimumset.md"]
         s38 = text[text.index("### 3.8 ") : text.index("\n---\n", text.index("### 3.8 "))]
-        assert [ln[:17] for ln in s38.splitlines() if _UP.search(ln)] == ["- **Setting it.**"]
+        assert [ln[:17] for ln in s38.splitlines() if _UP.search(ln)] == []

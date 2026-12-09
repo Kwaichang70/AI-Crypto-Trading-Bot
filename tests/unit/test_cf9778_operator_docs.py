@@ -16,6 +16,7 @@ import pytest
 import yaml
 
 from api.config import Settings
+from api.services import live_presence
 
 _ROOT = Path(__file__).resolve().parents[2]
 _FILES = {
@@ -23,6 +24,7 @@ _FILES = {
     "deploy": "docs/runbooks/deploy-fase1-minimumset.md",
     "page": "docs/runbooks/dashboard-cannot-stop-a-run.md",
     "brief": "docs/runbooks/release-r3-r4-operator-briefing.md",
+    "cf2401": "docs/runbooks/cf2401-live-context.md",
 }
 _SRC = {
     "bff": "apps/ui/src/lib/bff-routes.ts",
@@ -33,6 +35,10 @@ _SRC = {
     "optimizer": "packages/trading/optimizer.py",
     "compose": "infra/docker-compose.yml",
     "claude": "packages/trading/CLAUDE.md",
+    "runs": "apps/api/routers/runs.py",
+    "research_tx": "apps/api/db/research_tx.py",
+    "live": "apps/api/services/live_presence.py",
+    "dockerfile": "infra/Dockerfile.api",
 }
 
 
@@ -44,13 +50,30 @@ def _section(text: str, start: str, end: str) -> str:
     return text[text.index(start) : text.index(end, text.index(start) + 1)]
 
 
+def _bounds(name: str) -> tuple[int, int]:
+    meta = Settings.model_fields[name].metadata
+    ge, le = (next(getattr(m, k) for m in meta if hasattr(m, k)) for k in ("ge", "le"))
+    return ge, le
+
+
+_META = Settings.model_fields["db_application_name"].metadata
+_NAME = next(m.pattern for m in _META if hasattr(m, "pattern"))
+_CLS, _LEN = _NAME[1 : _NAME.index("{")], re.search(r"\{1,(\d+)\}", _NAME)[1]  # type: ignore[index]
+_ST, _LK = _bounds("db_research_statement_timeout_s"), _bounds("db_research_lock_timeout_s")
 _AWK = (
     'awk \'{n++} /^[0-9]+$/ && $1>=1 && $1<=50000 {ok=1} END{print (ok && n==1 ? "ok" : "FAIL")}\''
 )
 _CHECKS = (
     f"$DC config --format json | jq -r '.services.api.environment.JOB_MAX_BAR_SYMBOLS' | {_AWK}",
     f"$DC exec -T api printenv JOB_MAX_BAR_SYMBOLS | {_AWK}",
+    "$DC config --format json | jq -r '.services.api.environment | "
+    "[.DB_RESEARCH_STATEMENT_TIMEOUT_S, .DB_RESEARCH_LOCK_TIMEOUT_S, .DB_APPLICATION_NAME] | @tsv'"
+    " | awk -F'\\t' '{n++} $1 ~ /^[0-9]+$/ "
+    f"&& $2 ~ /^[0-9]+$/ && $1>={_ST[0]} && $1<={_ST[1]} && $2>={_LK[0]} && $2<={_LK[1]} && $2<$1 "
+    f"&& $3 ~ /^{_CLS}+$/ && length($3)<={_LEN} {{ok=1}} "
+    'END{print (ok && n==1 ? "ok" : "FAIL")}\'',
 )
+_SET_BACK = re.compile(r"set (?:it|the value) back|set back to 50,?000", re.I)
 
 
 def _problems(t: dict[str, str]) -> list[str]:
@@ -112,10 +135,29 @@ def _problems(t: dict[str, str]) -> list[str]:
         out.append("compose must forward the variable once, with the Settings default (CF-97-94)")
     for (
         ln
-    ) in s38.splitlines():  # prose or fenced: nothing but the two checks may read the environment
-        rest = ln.replace(_CHECKS[0], "").replace(_CHECKS[1], "")
+    ) in s38.splitlines():  # prose or fenced: nothing but the three checks may read the environment
+        rest = re.sub("|".join(map(re.escape, _CHECKS)), "", ln)
         if re.search(r"printenv|\bjq\b|\$DC config|inspect|grep|(?<![.\w])env\b", rest):
-            out.append(f"deploy 3.8: an environment reader outside the two checks: {ln[:50]}")
+            out.append(f"deploy 3.8: an environment reader outside the three checks: {ln[:50]}")
+    for name, key in (
+        ("research_job_running", "runs"),
+        ("optimize.aborted_live_run", "optimize"),
+        ("live_run_present", "live"),
+        ("live_run_starting", "live"),
+        ("live_state_unknown", "size"),
+        ("research.limit_clamped", "size"),
+        ("research.limit_override_armed", "size"),
+        ("db_timeout", "research_tx"),
+        ("57014", "research_tx"),
+        ("admission_slot_held", "admission"),
+    ):
+        if name not in t[key]:
+            out.append(f"the code no longer has {name}")
+    for name in ("env", "deploy", "brief", "claude", "cf2401"):  # CR2-97104-02
+        if _SET_BACK.search(" ".join(t[name].replace("\n#", "\n").split())):
+            out.append(f"{name}: the old set-back instruction is back")
+    if t["runs"].count('"Retry-After": "5"') < 2 or '"Retry-After": "5"' not in t["research_tx"]:
+        out.append("a Retry-After of 5 changed in the code")
     if "ABORTED_KILL_SWITCH" not in t["optimizer"]:
         out.append("the optimizer no longer defines ABORTED_KILL_SWITCH")
     for message in (
@@ -152,7 +194,22 @@ forwards the variable to the api container as `JOB_MAX_BAR_SYMBOLS: ${JOB_MAX_BA
 with no line, or an empty line, in `.env` the value is 50,000.
 A new value applies only when the api restarts, so D12 applies to that restart. Do not create a compose override file for it: the api environment must come only from `infra/docker-compose.yml`, which the section 3.3 render check reads.
 After editing `.env` and before the next compose `up` of any service (an `up` of the ui may also recreate the api when its environment changed, because the ui depends on the api), check the rendered value without printing it:
-The filter checks the limit for a host that has, or may get, a live run: 50,000. Only on a host without a live run, where a higher value of at most 100,000 is recorded in the deploy log, use `$1<=100000` instead of `$1<=50000` in both checks. Before a live run is created or promoted on that host, set the value back to 50,000 or lower, restart the api, and run both checks again with `$1<=50000`.
+The filter checks the default limit, 50,000. If this host's value is above 50,000 (at most 100,000, recorded in the deploy log), use `$1<=100000` instead of `$1<=50000` in both checks; the value does not have to be set back before a live run is created or promoted, because the api caps research at 50,000 automatically while a live run exists.
+With the limit above 50,000, a live create or promote can be refused (409, try again after a few seconds) while a large research job finishes its current step: one backtest, or one optimisation combination.
+about 90 seconds of computation on our test machine; longer on a slower server, or while price history that is not yet stored locally is being downloaded.
+A large optimisation stops at its next step so the live run can start.
+research above 50,000 stays refused, and a large optimisation stops, for 120 seconds, even if the live request is not retried.
+Resume, stop, emergency stop and the kill switch are never refused because of research or this limit. A resume is never refused because of research or this limit: a large backtest that is already running finishes next to the resumed run (about 90 seconds of computation on our test machine), and a large optimisation stops at its next step. `momentum_breakout` and `sl_tp_reversion` were not timed (CF-97-110).
+409 `research_job_running` (a live create or promote was refused; `Retry-After: 5`); 409 `aborted_live_run` (a large optimisation was stopped for a live run; log event `optimize.aborted_live_run`; nothing is saved); 422 `job_too_large` with `max_bar_symbols` 50,000 and a `reason`: `live_run_present`
+`live_run_starting` (a live create or promote is in flight or was refused in the last 120 seconds) or `live_state_unknown`
+the log line `research.limit_clamped` for each such refusal, and at every start with a limit above 50,000 the warning `research.limit_override_armed` with `configured` and `floor`.
+Before creating or promoting a live run on a host whose value is above 50,000 (H-97101-01): with no live run on the host (none running, resuming or orphaned), raise the value (at most 100,000, recorded in the deploy log), restart the api (D12 applies), and run both checks with `$1<=100000`. Then run one backtest of 1 \u00d7 100,000 bar-symbols with the slowest strategy you use, on a symbol and period whose price history is not yet stored on this host, and record its total duration in the deploy log. That figure is this host's longest delay for a live create or promote.
+Keep the defaults unless a measured persist needs more: raising them weakens the bound on a dead research backend, lowering them makes large research fail.
+ends with 503 `db_timeout` and `Retry-After: 5`; try again or make the request smaller.
+SQLSTATE 57014, a server-side statement cancel
+stops the api at start, as a wrong `JOB_MAX_BAR_SYMBOLS` does. A bad value also stops the migration step that runs before the api: it cannot read the settings, `alembic.ini` sets no database URL, and it ends with `RuntimeError: Database URL not configured`; the validation error that names the setting is printed just above it, and the container exits.
+Write a plain whole number, with no `$` and no quotes, next to both timeouts. After editing `.env` and before the next compose `up`, check the three research database settings without printing them:
+a plain name, no `$`, no quotes, visible to every database role; the migration step adds `-migrate`; a runbook query that filters on the name must use the same value
 so `$DC ps` shows it restarting
 **A wrong value stops the api from starting.**
 shows a validation error that names `job_max_bar_symbols`
@@ -183,6 +240,8 @@ Do not clear the switch to run or diagnose research
 The limit is 50,000 bar-symbols (range 1 to 500,000).
 the api. See `deploy-fase1-minimumset.md`, section 3.8.
 Compose forwards `JOB_MAX_BAR_SYMBOLS` from `.env` with default 50,000.
+with the limit above 50,000 a live create or promote can be refused (409 `research_job_running`, try again after a few seconds)
+resume, stop, emergency stop and the kill switch are never refused because of research or this limit
 A `.env` line reaches the api container only if the api `environment:` block in `infra/docker-compose.yml` references it as `${NAME}`. The container sees the block's key, which can differ from the `.env` name (for example `TRADING_ENVIRONMENT` in `.env` becomes `ENVIRONMENT` in the container). A `.env` line that no entry references has no effect on the api.
 usually 10 to 25 s, up to a minute or more for a heavy strategy (75 s measured)
 **Empty output or any error is a FAIL**
@@ -197,10 +256,21 @@ Never roll back during a live incident
 Part 2 section 7 (V-9737-07, and the V-9737-12 gate G1\u2013G3). Do not start the flip from this page.
 """,  # noqa: E501
     "env": """
+a plain name, no $ and no quotes, visible to every database role. A query that filters on the name must use the same value; the migration step appends -migrate.
+the server cancels a statement after
+stops the api at start. A bad value also stops the migration step that runs before the api: it cannot read the settings, alembic.ini sets no database URL, and it ends with RuntimeError: Database URL not configured; the validation error that names the setting is printed just above it, and the container exits; check the rendered values with the ok/FAIL check in deploy runbook 3.8 (it prints no value).
 Default 50000 (the CF-26-84 T2 limit next to a live run); accepted range 1 to 500000.
 forwards this variable to the api container with default 50000.
 Do not create a compose override file for it. The line stays commented at the default.
-""",
+""",  # noqa: E501
+    "dep": """
+A research database session of the old api process can still hold a lock for a short time after a crash or a recreate.
+D12 still applies, so deploy a migration only with no live positions.
+One or two `Exception terminating connection` ERROR lines right before a shutdown are the known cancel of a running research request at the end of the 25 s shutdown grace (CF-97-100). Before the last start, only the one or two `Exception terminating connection` lines within the 25 seconds before a planned stop are this known case; any other ERROR or CRITICAL line before the last start still needs an explanation
+""",  # noqa: E501
+    "cf2401": """
+An in-flight backtest or optimisation can keep the shutdown waiting up to 25 s, during which stop, emergency stop and the kill switch are unreachable and the engines still run. Press the kill switch before the stop and check that no research request is in flight (no research request is in flight when `$DC exec -T api curl -fsS http://localhost:8000/metrics | grep '^trading_admission_slot_held '` prints a value of 0, or prints nothing).
+""",  # noqa: E501
     "claude": """
 `infra/docker-compose.yml` forwards the variable (default 50 000). The api accepts 1 to 500,000
 """,
@@ -221,7 +291,9 @@ brief | A `.env` line that no entry references has no effect on the api. ==> A `
 brief | which can differ from the `.env` name ==> which equals the `.env` name
 brief | **D12:** deploy only with no live positions ==> **D12:** deploy at any time
 brief | Do not start the flip from this page. ==> Start the flip from this page.
-brief | up to 100,000 only on a host without a live run ==> up to 500,000 only on a host without a live run
+brief | at most 100,000, recorded in the deploy log ==> at most 500,000, recorded in the deploy log
+brief | stays refused for 120 seconds ==> stays refused for 20 seconds
+brief | are never refused ==> are refused too
 brief | with no `$` and no quotes ==> with quotes
 brief | ## 1. R3 ==> ## 1. R3 (see https://host.tail1234.ts.net)
 brief | ## 2. What arrives ==> ## 2. What arrives (10.0.0.5)
@@ -229,14 +301,28 @@ brief | ## 3. The flip ==> ## 3. The flip (C:\\Users\\x)
 deploy | Do not create a compose override file for it: ==> Create a compose override file for it:
 deploy | which the section 3.3 render check reads ==> which nobody reads
 deploy | the value is 50,000. ==> the value is 50,000. Set 25,000 on a T0 tier limit host.
-deploy | set back to 50,000 or lower, with an api restart ==> kept as it is
+deploy | caps research at 50,000 automatically, and a live ==> caps research at 100,000 automatically, and a live
 deploy | The api accepts 1 to 500,000 ==> The api accepts 1 to 100,000
 deploy | outside 1 to 500,000 ==> outside 1 to 100,000
 deploy | bounds 1 and 500,000 ==> bounds 1 and 100,000
 deploy | so `$DC ps` shows it restarting ==> so `$DC ps` shows it running
 deploy | $1<=50000 ==> $1<=100000
-deploy | has, or may get, a live run: 50,000. ==> has a live run: 50,000.
-deploy | set the value back to 50,000 or lower, restart the api, ==> keep the value,
+deploy | The filter checks the default limit, 50,000. ==> The filter checks the live limit, 50,000.
+deploy | about 90 seconds ==> about 9 seconds
+deploy | for 120 seconds, even ==> for 20 seconds, even
+deploy | the kill switch are never refused because of ==> the kill switch are refused because of
+deploy | 409 `aborted_live_run` ==> 409 `aborted_kill_switch`
+deploy | `live_state_unknown` (the ==> `live_state_known` (the
+deploy | record its total duration in the deploy log ==> record nothing
+deploy | `momentum_breakout` and `sl_tp_reversion` were not timed ==> `momentum_breakout` and `sl_tp_reversion` were timed
+deploy | 503 `db_timeout` and `Retry-After: 5` ==> 500 and `Retry-After: 50`
+deploy | a server-side statement cancel ==> a client-side cancel
+deploy | (5 to 600, default 15) ==> (5 to 600, default 30)
+deploy | 5 seconds (lock) or 15 seconds (statement) ==> 50 seconds (lock) or 15 seconds (statement)
+deploy | any other ERROR or CRITICAL line before the last start still needs an explanation ==> any other ERROR or CRITICAL line before the last start is ignored
+cf2401 | keep the shutdown waiting up to 25 s ==> keep the shutdown waiting up to 5 s
+env | name, no $ and no quotes, visible to every database role. ==> name.
+env | (1 to 60, default 5 ==> (1 to 600, default 5
 deploy | before the next compose `up` of any service ==> before any `$DC up`
 deploy | It must print `ok`. ==> It must print `ok`. Run `printenv | grep JOB_MAX`.
 deploy | It must print `ok`. ==> It must print `ok`. Run `env | grep JOB_MAX`.
@@ -270,6 +356,16 @@ claude | a value outside that range makes it refuse to start ==> a value outside
 env | Write a plain whole number ==> Write any number
 deploy | printenv JOB_MAX_BAR_SYMBOLS | awk ==> printenv JOB_MAX_BAR_SYMBOLS #
 deploy | the ui depends on the api ==> the ui is independent
+deploy | Before creating or promoting a live run on a host whose ==> Before running with a value above 50,000 on a host whose
+deploy | with no live run on the host ==> on the host
+deploy | .DB_APPLICATION_NAME] | @tsv' ==> .DB_APPLICATION_NAME] | @csv'
+deploy | A new value applies only ==> Set it back to 50,000 or lower before a live run is created or promoted. A new value applies only
+brief | Compose forwards `JOB_MAX_BAR_SYMBOLS` ==> Set the value back to 50,000 or lower before a live run is created or promoted. Compose forwards `JOB_MAX_BAR_SYMBOLS`
+env | Do not create a compose override file for it. ==> Set back to 50,000 or lower before a live run. Do not create a compose override file for it.
+claude | The fixed 500 000 ceiling ==> Set it back to 50,000 or lower before a live run is created or promoted. The fixed 500 000 ceiling
+deploy | - A `.env` line reaches the api container ==> - Set back to 50,000 or lower before a live run is created or promoted.<NL>- A `.env` line reaches the api container
+deploy | D12 still applies, so deploy a migration ==> Set the value back to 50,000 or lower before a live run is created. D12 still applies, so deploy a migration
+cf2401 | - **After a SIGKILL.** ==> - Set it back to 50,000 or lower before a live run is created.<NL>- **After a SIGKILL.**
 env | # JOB_MAX_BAR_SYMBOLS=50000 ==> JOB_MAX_BAR_SYMBOLS=100000
 env | accepted range 1 to 500000 ==> accepted range 1 to 5000
 """  # noqa: E501
@@ -281,13 +377,19 @@ def _rule() -> tuple[str, str, str]:
     le = next(m.le for m in field.metadata if hasattr(m, "le"))
     rule = (
         f"The api accepts {ge} to {le:,}; a value outside that range makes it refuse to start. "
-        f"The operating rule is narrower (CF-26-84 T2): {field.default:,} or lower on a host that "
-        "has, or may get, a live run; up to 100,000 only on a host without a live run, recorded "
-        f"in the deploy log, and set back to {field.default:,} or lower, with an api restart, "
-        "before a live run is created or promoted. Write a plain whole number, with no `$` and no "
-        "quotes; a `${NAME}` value would copy another variable into the api."
+        "The operating rule is narrower (CF-26-84 T2): at most 100,000, recorded in the deploy "
+        f"log. While a live run exists the api caps research at {live_presence.LIVE_FLOOR:,} "
+        "automatically, and a live create or promote can be refused (409, try again after a few "
+        "seconds) while a larger research job finishes its current step. Write a plain whole "
+        "number, with no `$` and no quotes; a `${NAME}` value would copy another variable into "
+        "the api."
     )
     return rule, f"outside {ge} to {le:,}", f"bounds {ge} and {le:,}"
+
+
+def _span(name: str) -> str:
+    ge, le = _bounds(name)
+    return f"({ge} to {le}, default {Settings.model_fields[name].default}"
 
 
 def _needle_problems(t: dict[str, str]) -> list[str]:
@@ -295,15 +397,48 @@ def _needle_problems(t: dict[str, str]) -> list[str]:
         "d38": " ".join(_section(t["deploy"], "### 3.8 ", "\n---\n").split()),
         "page": " ".join(_section(t["page"], "### 4.7 ", "## 5. ").split()),
         "brief": " ".join(t["brief"].split()),
+        "dep": " ".join(t["deploy"].split()),
+        "cf2401": " ".join(t["cf2401"].split()),
         "claude": " ".join(t["claude"].split()),
         "env": " ".join(t["env"].replace("\n#", "\n").split()),
     }
     rule, outside, bounds = _rule()
+    grace = re.search(r'"--timeout-graceful-shutdown", "(\d+)"', t["dockerfile"])
+    stmt, lock = _span("db_research_statement_timeout_s"), _span("db_research_lock_timeout_s")
+    pend, ttl = int(live_presence.PENDING_S), int(live_presence.INTENT_TTL_S)
+    dl = Settings.model_fields["db_research_lock_timeout_s"].default
+    ds = Settings.model_fields["db_research_statement_timeout_s"].default
+    _default = Settings.model_fields["db_application_name"].default
     extra = {
-        "d38": [rule, outside, bounds, *(f"`{c}`" for c in _CHECKS)],
-        "brief": [rule],
-        "env": [rule],
+        "d38": [
+            rule,
+            outside,
+            bounds,
+            *(f"`{c}`" for c in _CHECKS),
+            f"`DB_RESEARCH_STATEMENT_TIMEOUT_S` {stmt}",
+            f"`DB_RESEARCH_LOCK_TIMEOUT_S` {lock}",
+            f"for {pend} seconds",
+            f"last {ttl} seconds",
+            f"`{_CHECKS[2]}` must print `ok`.",
+            f"(default `{_default}`, a plain name",
+        ],
+        "brief": [rule, f"stays refused for {pend} seconds"],
+        "env": [
+            rule,
+            f"DB_RESEARCH_STATEMENT_TIMEOUT_S seconds {stmt}",
+            f"DB_RESEARCH_LOCK_TIMEOUT_S seconds {lock}",
+            f"(1 to {_LEN} characters of A-Z a-z 0-9 _ . -)",
+            f"DB_APPLICATION_NAME={_default}",
+            f"no quotes. DB_RESEARCH_STATEMENT_TIMEOUT_S={ds}",
+            f"no quotes. DB_RESEARCH_LOCK_TIMEOUT_S={dl}",
+        ],
         "claude": [rule],
+        "dep": [
+            f"{grace and grace.group(1)} s shutdown grace",
+            f"bound that wait to {dl} seconds (lock) or {ds} seconds (statement)",
+            f"within the {grace and grace.group(1)} seconds before a planned stop",
+        ],
+        "cf2401": [f"waiting up to {grace and grace.group(1)} s"],
     }
     return [
         f"{name}: {n}"
