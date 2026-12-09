@@ -39,6 +39,7 @@ _SRC = {
     "research_tx": "apps/api/db/research_tx.py",
     "live": "apps/api/services/live_presence.py",
     "dockerfile": "infra/Dockerfile.api",
+    "config": "apps/api/config.py",
 }
 
 
@@ -92,7 +93,7 @@ def _problems(t: dict[str, str]) -> list[str]:
                 out.append(f"{name}: the number {number} is missing")
     if re.search(r"^JOB_MAX_BAR_SYMBOLS=", t["env"], re.M):
         out.append("env: the example line stays commented at the default")
-    if f"# JOB_MAX_BAR_SYMBOLS={default}" not in t["env"] or "1 to 500000" not in t["env"]:
+    if f"# JOB_MAX_BAR_SYMBOLS={default}" not in t["env"] or "1 to 100000" not in t["env"]:
         out.append("env: the default or the range differs from Settings")
     budget = re.search(r'route\("POST", "optimize", (\d+)\)', t["bff"])
     if not budget or any(f"{budget.group(1)} s" not in x for x in (page, brief)):
@@ -118,7 +119,7 @@ def _problems(t: dict[str, str]) -> list[str]:
         if name == "env":  # only the exact rule sentence may name 100,000
             text = " ".join(text.replace("\n#", "\n").split()).replace(
                 " ".join(_rule()[0].split()), ""
-            )
+            ).replace(f"1 to {top}", "")  # the range clause names the bound as 100000
         bad = r"25,?000|T0 tier limit" + (r"|100,?000" if name == "env" else "")
         if re.search(bad, text) or "compose override" in text.replace(
             "Do not create a compose override file", ""
@@ -153,7 +154,7 @@ def _problems(t: dict[str, str]) -> list[str]:
     ):
         if name not in t[key]:
             out.append(f"the code no longer has {name}")
-    for name in ("env", "deploy", "brief", "claude", "cf2401"):  # CR2-97104-02
+    for name in ("env", "deploy", "brief", "claude", "cf2401", "config"):  # CR2-97104-02
         if _SET_BACK.search(" ".join(t[name].replace("\n#", "\n").split())):
             out.append(f"{name}: the old set-back instruction is back")
     if t["runs"].count('"Retry-After": "5"') < 2 or '"Retry-After": "5"' not in t["research_tx"]:
@@ -189,7 +190,7 @@ def _problems(t: dict[str, str]) -> list[str]:
 _NEEDLES = {
     "d38": """
 `JOB_MAX_BAR_SYMBOLS` bar-symbols (bars times symbols) with `422` and code `job_too_large`
-The default is **50,000** (the CF-26-84 T2 limit next to a live run); the accepted range is 1 to 500,000.
+The default is **50,000** (the CF-26-84 T2 limit next to a live run); the accepted range is 1 to 100,000.
 forwards the variable to the api container as `JOB_MAX_BAR_SYMBOLS: ${JOB_MAX_BAR_SYMBOLS:-50000}`
 with no line, or an empty line, in `.env` the value is 50,000.
 A new value applies only when the api restarts, so D12 applies to that restart. Do not create a compose override file for it: the api environment must come only from `infra/docker-compose.yml`, which the section 3.3 render check reads.
@@ -212,6 +213,7 @@ Write a plain whole number, with no `$` and no quotes, next to both timeouts. Af
 a plain name, no `$`, no quotes, visible to every database role; the migration step adds `-migrate`; a runbook query that filters on the name must use the same value
 so `$DC ps` shows it restarting
 **A wrong value stops the api from starting.**
+(for example `0`, `100001`, `abc`)
 shows a validation error that names `job_max_bar_symbols`
 restart the api as the recovery sentence of the STOP item in section 3.3 does (D12 applies)
 A `.env` line reaches the api container only if the api `environment:` block in `infra/docker-compose.yml` references it as `${NAME}`. The container sees the block's key, which can differ from the `.env` name (for example `TRADING_ENVIRONMENT` in `.env` becomes `ENVIRONMENT` in the container). A `.env` line that no entry references has no effect on the api.
@@ -237,7 +239,7 @@ an image-looking path no longer skips it
 check the session and role before anything about the request
 So any script or tool that used the API without a key breaks
 Do not clear the switch to run or diagnose research
-The limit is 50,000 bar-symbols (range 1 to 500,000).
+The limit is 50,000 bar-symbols (range 1 to 100,000).
 the api. See `deploy-fase1-minimumset.md`, section 3.8.
 Compose forwards `JOB_MAX_BAR_SYMBOLS` from `.env` with default 50,000.
 with the limit above 50,000 a live create or promote can be refused (409 `research_job_running`, try again after a few seconds)
@@ -259,7 +261,7 @@ Part 2 section 7 (V-9737-07, and the V-9737-12 gate G1\u2013G3). Do not start th
 a plain name, no $ and no quotes, visible to every database role. A query that filters on the name must use the same value; the migration step appends -migrate.
 the server cancels a statement after
 stops the api at start. A bad value also stops the migration step that runs before the api: it cannot read the settings, alembic.ini sets no database URL, and it ends with RuntimeError: Database URL not configured; the validation error that names the setting is printed just above it, and the container exits; check the rendered values with the ok/FAIL check in deploy runbook 3.8 (it prints no value).
-Default 50000 (the CF-26-84 T2 limit next to a live run); accepted range 1 to 500000.
+Default 50000 (the CF-26-84 T2 limit next to a live run); accepted range 1 to 100000.
 forwards this variable to the api container with default 50000.
 Do not create a compose override file for it. The line stays commented at the default.
 """,  # noqa: E501
@@ -272,7 +274,8 @@ One or two `Exception terminating connection` ERROR lines right before a shutdow
 An in-flight backtest or optimisation can keep the shutdown waiting up to 25 s, during which stop, emergency stop and the kill switch are unreachable and the engines still run. Press the kill switch before the stop and check that no research request is in flight (no research request is in flight when `$DC exec -T api curl -fsS http://localhost:8000/metrics | grep '^trading_admission_slot_held '` prints a value of 0, or prints nothing).
 """,  # noqa: E501
     "claude": """
-`infra/docker-compose.yml` forwards the variable (default 50 000). The api accepts 1 to 500,000
+`JOB_MAX_BAR_SYMBOLS`, default 50 000, range 1 to 100 000)
+`infra/docker-compose.yml` forwards the variable (default 50 000). The api accepts 1 to 100,000,
 """,
 }
 _PLANTED = r"""
@@ -280,7 +283,7 @@ brief | deploy `e62f5ae`, ==> deploy `e62f5ad`,
 brief | at most N bar-symbols ==> at most N bars
 brief | The dashboard waits 305 s ==> The dashboard waits 70 s
 brief | 50,000 bar-symbols ==> 100,000 bar-symbols
-brief | (range 1 to 500,000) ==> (range 1 to 5,000,000)
+brief | (range 1 to 100,000) ==> (range 1 to 500,000)
 brief | `job_too_large` ==> `too_large`
 brief | usually 10 to 25 s ==> usually 10 to 25 min
 brief | **Empty output or any error is a FAIL** ==> Empty output is fine
@@ -291,7 +294,7 @@ brief | A `.env` line that no entry references has no effect on the api. ==> A `
 brief | which can differ from the `.env` name ==> which equals the `.env` name
 brief | **D12:** deploy only with no live positions ==> **D12:** deploy at any time
 brief | Do not start the flip from this page. ==> Start the flip from this page.
-brief | at most 100,000, recorded in the deploy log ==> at most 500,000, recorded in the deploy log
+brief | Record a value above 50,000 in the deploy log. ==> Record nothing in the deploy log.
 brief | stays refused for 120 seconds ==> stays refused for 20 seconds
 brief | are never refused ==> are refused too
 brief | with no `$` and no quotes ==> with quotes
@@ -302,9 +305,9 @@ deploy | Do not create a compose override file for it: ==> Create a compose over
 deploy | which the section 3.3 render check reads ==> which nobody reads
 deploy | the value is 50,000. ==> the value is 50,000. Set 25,000 on a T0 tier limit host.
 deploy | caps research at 50,000 automatically, and a live ==> caps research at 100,000 automatically, and a live
-deploy | The api accepts 1 to 500,000 ==> The api accepts 1 to 100,000
-deploy | outside 1 to 500,000 ==> outside 1 to 100,000
-deploy | bounds 1 and 500,000 ==> bounds 1 and 100,000
+deploy | The api accepts 1 to 100,000 ==> The api accepts 1 to 500,000
+deploy | outside 1 to 100,000 ==> outside 1 to 500,000
+deploy | bounds 1 and 100,000 ==> bounds 1 and 500,000
 deploy | so `$DC ps` shows it restarting ==> so `$DC ps` shows it running
 deploy | $1<=50000 ==> $1<=100000
 deploy | The filter checks the default limit, 50,000. ==> The filter checks the live limit, 50,000.
@@ -352,7 +355,8 @@ deploy | **A wrong value stops the api from starting.** ==> A wrong value is ign
 compose | ${JOB_MAX_BAR_SYMBOLS:-50000}   # research ==> ${JOB_MAX_BAR_SYMBOLS:-100000}   # research
 compose | JOB_MAX_BAR_SYMBOLS:          ${JOB_MAX_BAR_SYMBOLS:-50000}   # research size limit (bar-symbols)<NL> ==> # gone<NL>
 compose | TRUSTED_PROXY_COUNT: ${TRUSTED_PROXY_COUNT:-1}<NL> ==> TRUSTED_PROXY_COUNT: ${TRUSTED_PROXY_COUNT:-1}<NL>      JOB_MAX_BAR_SYMBOLS: ${JOB_MAX_BAR_SYMBOLS:-100000}<NL>
-claude | a value outside that range makes it refuse to start ==> a value outside that range is clamped
+claude | the CF-26-84 T2 upper bound; ==> the CF-26-84 T2 lower bound;
+deploy | a value outside that range makes it refuse to start ==> a value outside that range is clamped
 env | Write a plain whole number ==> Write any number
 deploy | printenv JOB_MAX_BAR_SYMBOLS | awk ==> printenv JOB_MAX_BAR_SYMBOLS #
 deploy | the ui depends on the api ==> the ui is independent
@@ -367,7 +371,8 @@ deploy | - A `.env` line reaches the api container ==> - Set back to 50,000 or l
 deploy | D12 still applies, so deploy a migration ==> Set the value back to 50,000 or lower before a live run is created. D12 still applies, so deploy a migration
 cf2401 | - **After a SIGKILL.** ==> - Set it back to 50,000 or lower before a live run is created.<NL>- **After a SIGKILL.**
 env | # JOB_MAX_BAR_SYMBOLS=50000 ==> JOB_MAX_BAR_SYMBOLS=100000
-env | accepted range 1 to 500000 ==> accepted range 1 to 5000
+env | accepted range 1 to 100000 ==> accepted range 1 to 5000
+config | the CF-26-84 T2 upper bound, ==> set it back to 50,000 before a live run; the upper bound,
 """  # noqa: E501
 
 
@@ -376,9 +381,10 @@ def _rule() -> tuple[str, str, str]:
     ge = next(m.ge for m in field.metadata if hasattr(m, "ge"))
     le = next(m.le for m in field.metadata if hasattr(m, "le"))
     rule = (
-        f"The api accepts {ge} to {le:,}; a value outside that range makes it refuse to start. "
-        "The operating rule is narrower (CF-26-84 T2): at most 100,000, recorded in the deploy "
-        f"log. While a live run exists the api caps research at {live_presence.LIVE_FLOOR:,} "
+        f"The api accepts {ge} to {le:,}, the CF-26-84 T2 upper bound; a value outside that "
+        "range makes it refuse to start. Record a value above "
+        f"{live_presence.LIVE_FLOOR:,} in the deploy log. While a live run exists the api caps "
+        f"research at {live_presence.LIVE_FLOOR:,} "
         "automatically, and a live create or promote can be refused (409, try again after a few "
         "seconds) while a larger research job finishes its current step. Write a plain whole "
         "number, with no `$` and no quotes; a `${NAME}` value would copy another variable into "

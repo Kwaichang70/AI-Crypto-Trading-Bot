@@ -397,11 +397,11 @@ Core trading engine containing the heart of the system.
   Paper/live carry no symbol cap (WP23-P4-SEC-06, carry-forward).
 - Per-server size limit (CF-97-32, UQ-97-7; same two endpoints, checked after the bounds above, so those
   codes keep priority): `ceil((end - start) / tf) * symbols` above `Settings.job_max_bar_symbols` (env
-  `JOB_MAX_BAR_SYMBOLS`, default 50 000, range 1 to 500 000) is 422 `{"code": "job_too_large",
+  `JOB_MAX_BAR_SYMBOLS`, default 50 000, range 1 to 100 000) is 422 `{"code": "job_too_large",
   "max_bar_symbols": N}` before any idempotency claim, fetch or slot (`api/services/research_size.py`). 50 000
   is the CF-26-84 T2 limit next to a live run; `infra/docker-compose.yml` forwards the variable (default 50 000).
-  The api accepts 1 to 500,000; a value outside that range makes it refuse to start. The
-  operating rule is narrower (CF-26-84 T2): at most 100,000, recorded in the deploy log.
+  The api accepts 1 to 100,000, the CF-26-84 T2 upper bound; a value outside that range makes it
+  refuse to start. Record a value above 50,000 in the deploy log.
   While a live run exists the api caps research at 50,000 automatically, and a live create
   or promote can be refused (409, try again after a few seconds) while a larger research
   job finishes its current step. Write a plain whole number, with no `$` and no quotes; a

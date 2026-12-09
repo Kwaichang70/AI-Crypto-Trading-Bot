@@ -549,13 +549,13 @@ class Settings(BaseSettings):
     job_max_bar_symbols: int = Field(
         default=50_000,
         ge=1,
-        le=500_000,
+        le=100_000,
         description=(
             "Largest backtest or optimize request, in bar-symbols, this server accepts; a larger "
             "one is refused with 422 job_too_large before any fetch.  Default 50000 is the "
-            "CF-26-84 T2 limit next to a live run; 100000 is allowed only as an explicit "
-            "per-host override on a host without a live run.  Cannot exceed the fixed 500000 "
-            "ceiling."
+            "CF-26-84 T2 limit next to a live run; up to 100000, the CF-26-84 T2 upper bound, "
+            "is allowed as a per-host override.  With a live run present the API limits "
+            "research to 50000 itself."
         ),
     )
 

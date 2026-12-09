@@ -72,11 +72,13 @@ def test_s_default_is_50000_and_the_ceiling_is_the_fixed_one() -> None:
     assert Settings.model_fields["job_max_bar_symbols"].default == 50_000
     assert get_settings().job_max_bar_symbols == 50_000
     assert MAX_BACKTEST_BARS == 500_000
-    top = Settings(job_max_bar_symbols=MAX_BACKTEST_BARS)  # type: ignore[call-arg]
-    assert top.job_max_bar_symbols == MAX_BACKTEST_BARS
+    top = Settings(job_max_bar_symbols=100_000)  # type: ignore[call-arg]
+    assert top.job_max_bar_symbols == 100_000  # CF-97-109: the CF-26-84 T2 upper bound
 
 
-@pytest.mark.parametrize("bad", [0, MAX_BACKTEST_BARS + 1, -1, "abc", 1.5, "1e5", ""])
+@pytest.mark.parametrize(
+    "bad", [0, 100_001, MAX_BACKTEST_BARS, MAX_BACKTEST_BARS + 1, -1, "abc", 1.5, "1e5", ""]
+)
 def test_s_invalid_values_are_rejected(bad: object) -> None:
     with pytest.raises(ValidationError):
         Settings(job_max_bar_symbols=bad)  # type: ignore[call-arg]
