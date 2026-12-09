@@ -83,6 +83,7 @@ from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from api.db.models import EquitySnapshotORM, RunORM
+from api.db.research_tx import research_tx
 
 __all__ = [
     "DEFAULT_PRUNE_BATCH",
@@ -183,7 +184,7 @@ async def _run_batched(
     (off by at most one batch).
     """
     while True:
-        async with session_factory() as session:
+        async with session_factory() as session, research_tx(session, "retention"):
             await session.execute(_PIN_ORDERED_INDEX_SCAN)
             result = await session.execute(build(cutoff, batch))
             # DBAPI rowcount may be None or -1 ("unknown"): never go negative.

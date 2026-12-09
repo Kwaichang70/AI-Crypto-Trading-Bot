@@ -29,6 +29,7 @@ from sqlalchemy.orm import selectinload
 
 from api.db import get_db
 from api.db.models import OptimizationEntryORM, OptimizationRunORM
+from api.db.research_tx import apply_timeouts, classify_timeout
 from api.schemas import CostProfileSummary
 from api.services import admission, kill_switch
 from api.services.cost_profiles import (
@@ -629,6 +630,7 @@ async def run_optimization(
             elapsed_seconds=float(result.elapsed_seconds),
             run_metadata=run_metadata,
         )
+        await apply_timeouts(db)
         db.add(orm_run)
         await db.flush()  # Assign PK before inserting child rows
 
@@ -669,6 +671,10 @@ async def run_optimization(
             **mtf_context_response_fields(run_metadata, "optimize", orm_run.strategy_name),
         )
 
+    except Exception as exc:
+        if (http := classify_timeout(exc, "optimize")) is not None:
+            raise http from exc
+        raise
     finally:
         lease.release()
 

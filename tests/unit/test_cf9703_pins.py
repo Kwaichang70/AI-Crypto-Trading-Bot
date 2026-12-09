@@ -592,8 +592,9 @@ def test_m_no_asyncio_primitive_exists_at_import_and_there_is_one_reset() -> Non
 def test_m_settings_gain_no_admission_field() -> None:
     from api.config import Settings
 
+    allowed = {"db_research_statement_timeout_s", "db_research_lock_timeout_s"}  # CF-97-24(4)(b)
     assert not [
         f
         for f in Settings.model_fields
-        if re.search(r"admission|hold_long|retry_after|research|slot", f)
+        if f not in allowed and re.search(r"admission|hold_long|retry_after|research|slot", f)
     ]

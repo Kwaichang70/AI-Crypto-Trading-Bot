@@ -28,6 +28,7 @@ from sqlalchemy.dialects import postgresql
 from sqlalchemy.sql.elements import TextClause
 from structlog.testing import capture_logs
 
+from api.db import research_tx
 from api.services.retention import (
     build_backtest_prune_stmt,
     build_timestamp_prune_stmt,
@@ -51,6 +52,9 @@ class _FakeSession:
         self.commit = AsyncMock()
 
     async def execute(self, stmt: Any, *_a: Any, **_k: Any) -> _FakeResult:
+        if stmt is research_tx._SET:  # the transaction-local DB time limits (CF-97-24(4)(b))
+            self._owner.events.append(("timeout", stmt))
+            return _FakeResult(0)
         if isinstance(stmt, TextClause):  # the transaction-scoped planner pin
             self._owner.events.append(("pin", str(stmt)))
             return _FakeResult(0)
@@ -141,7 +145,7 @@ async def test_every_delete_is_preceded_by_the_planner_pin_in_its_session() -> N
     f = _FakeFactory([2, 1, 2, 0, 1])  # batch=2: paper 2,1 ; live 2,0 ; backtest 1
     await _prune(f, batch=2)
     kinds = [k for k, _ in f.events]
-    assert kinds == ["pin", "delete"] * 5
+    assert kinds == ["timeout", "pin", "delete"] * 5
     assert all(v == PIN_SQL for k, v in f.events if k == "pin")
 
 

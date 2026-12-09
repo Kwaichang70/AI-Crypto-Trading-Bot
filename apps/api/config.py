@@ -278,6 +278,15 @@ class Settings(BaseSettings):
     db_pool_timeout: float = Field(
         default=30.0, gt=0, description="Seconds to wait for a pool connection"
     )
+    db_research_statement_timeout_s: int = Field(default=15, ge=5, le=600)  # CF-97-24(4)(b)
+    db_research_lock_timeout_s: int = Field(default=5, ge=1, le=60)
+    db_application_name: str = Field(default="ai-crypto-bot-api", pattern=r"^[A-Za-z0-9_.-]{1,48}$")
+
+    @model_validator(mode="after")
+    def _lock_below_statement(self) -> Settings:
+        if self.db_research_lock_timeout_s >= self.db_research_statement_timeout_s:
+            raise ValueError("db_research_lock_timeout_s must be below the statement timeout")
+        return self
 
     # ------------------------------------------------------------------
     # Redis (optional caching / job queue)

@@ -723,6 +723,7 @@ async def test_the_store_runs_on_its_own_engine_that_hides_parameters(
         db_pool_size=1,
         db_max_overflow=0,
         db_pool_timeout=1.0,
+        db_application_name="probe",
         debug=False,
     )
     monkeypatch.setattr(session_mod, "get_settings", lambda: ns)

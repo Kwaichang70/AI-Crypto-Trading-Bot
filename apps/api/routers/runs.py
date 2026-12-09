@@ -53,6 +53,7 @@ from api.db.models import (
     RunORM,
     TradeORM,
 )
+from api.db.research_tx import apply_timeouts, classify_timeout
 from api.db.session import get_db
 from api.deps import require_admin
 from api.services import admission, egress_budget, spawn_hooks
@@ -1242,6 +1243,8 @@ async def create_run(
     else:
         lease = admission.NO_LEASE
     try:
+        if is_backtest:
+            await apply_timeouts(db)
         db.add(run_orm)
         await db.flush()  # Assign the PK within the transaction without committing
 
@@ -1545,7 +1548,7 @@ async def create_run(
             "idempotency_in_progress", key=_idempotency_key
         ) from _ownership_lost_exc
 
-    except BaseException:
+    except BaseException as exc:
         # WP7.0 (SY-70-09/G-12): roll back FIRST -- this releases any row
         # lock store.complete() may have taken -- THEN mark the claim
         # failed in a dedicated session so a retry can reclaim it once
@@ -1618,6 +1621,8 @@ async def create_run(
             # keeps running to completion independently. Nothing more to
             # do here; fall through to re-raising the original exception.
             pass
+        if is_backtest and (http := classify_timeout(exc, "backtest")) is not None:
+            raise http from exc
         raise
     finally:
         lease.release()

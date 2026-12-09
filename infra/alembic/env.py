@@ -51,7 +51,7 @@ if str(_PROJECT_ROOT) not in sys.path:
 # Import application settings for the database URL.
 # This MUST happen after path setup so that `api` is importable.
 # ---------------------------------------------------------------------------
-from api.config import get_settings  # noqa: E402
+from api.config import Settings, get_settings  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Import Base metadata.
@@ -179,11 +179,17 @@ async def run_async_migrations() -> None:
     fresh connection and releases it immediately on completion.
     """
     url = _get_database_url()
+    try:
+        name = get_settings().db_application_name
+    except Exception:  # same Settings fallback as _get_database_url
+        name = Settings.model_fields["db_application_name"].default
+    app_name = f"{name}-migrate"
     connectable = create_async_engine(
         url,
         poolclass=pool.NullPool,
         # Disable echo during migrations to keep output clean
         echo=False,
+        connect_args={"server_settings": {"application_name": app_name}},
     )
 
     async with connectable.connect() as connection:
