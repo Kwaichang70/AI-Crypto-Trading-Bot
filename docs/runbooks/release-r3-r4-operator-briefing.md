@@ -33,6 +33,6 @@ One page of facts and links for the operator who deploys R3 and later runs the R
 - **The gate** G1 to G3 is in `api-key-auth-switch.md`, section 7.1. **Empty output or any error is a FAIL**, never a pass.
 - **Keyless probes stay outside the 24 h window;** a run restarts it (section 7.1).
 - **The fallback helpers pass `-q` first,** so they ignore `~/.curlrc` (`dashboard-cannot-stop-a-run.md`, section 3).
-- **The 7-day watch** is section 8.6. Its output is the oldest log line it read, then a count, then the grouped list. A count of `0` is a clean day; a `FAIL` line is a failed read, not a clean day; a first timestamp younger than 24 h means part of the day was not read. After an api recreate, extend the watch by a day.
+- **The 7-day watch** is section 8.6. Its output is the current time and the timestamp of the oldest log line it read, then a count, then the grouped list. A count of `0` is a clean day; a `FAIL` line is a failed read, not a clean day; a first timestamp younger than 24 h means part of the day was not read. After an api recreate, extend the watch by a day.
 - **Record the Node image digest at deploy** (`api-key-auth-switch.md`, section 8.4).
 - **Rollback re-opens the API.** Never roll back during a live incident; use the fallback page instead (`api-key-auth-switch.md`, section 9; `dashboard-cannot-stop-a-run.md`).

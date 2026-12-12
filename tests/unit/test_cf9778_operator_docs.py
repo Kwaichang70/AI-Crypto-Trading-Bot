@@ -9,7 +9,10 @@ offenders prove each check. The briefing holds no command, so it needs no comman
 
 from __future__ import annotations
 
+import os
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -74,6 +77,13 @@ _CHECKS = (
     f"&& $3 ~ /^{_CLS}+$/ && length($3)<={_LEN} {{ok=1}} "
     'END{print (ok && n==1 ? "ok" : "FAIL")}\'',
 )
+_EXIT = "If a `$DC` command prints an `.env` parse error (for example `unterminated quoted value` or `Invalid template`), do not copy the error text into the deploy log or a chat: it can contain the value of that `.env` line. Write only `exit=N`, and fix the line in `.env` privately."  # noqa: E501
+_READERS = re.compile(  # CF-97-90 part 2: other ways to read the environment in 3.8
+    r"\benviron\b|sh\s+-c\b|declare\s+-p\b|\becho\b.*JOB_MAX_BAR_SYMBOLS"
+    r"|JOB_MAX_BAR_SYMBOLS.*\becho\b|docker[ -]compose(?![.\w-]).*\bconfig\b|\$\{DC\}"
+    r"|\$DC(?:\s+-\S+(?:\s+[^\s-]\S*)?)*\s+config\b"
+    r"|\bcat\b.*\.env\b"
+)
 _SET_BACK = re.compile(r"set (?:it|the value) back|set back to 50,?000", re.I)
 
 
@@ -117,9 +127,11 @@ def _problems(t: dict[str, str]) -> list[str]:
         out.append("the ENVIRONMENT/TRADING_ENVIRONMENT example is no longer true in compose")
     for name, text in (("env", t["env"]), ("deploy 3.8", d38), ("brief", brief)):
         if name == "env":  # only the exact rule sentence may name 100,000
-            text = " ".join(text.replace("\n#", "\n").split()).replace(
-                " ".join(_rule()[0].split()), ""
-            ).replace(f"1 to {top}", "")  # the range clause names the bound as 100000
+            text = (
+                " ".join(text.replace("\n#", "\n").split())
+                .replace(" ".join(_rule()[0].split()), "")
+                .replace(f"1 to {top}", "")
+            )  # the range clause names the bound as 100000
         bad = r"25,?000|T0 tier limit" + (r"|100,?000" if name == "env" else "")
         if re.search(bad, text) or "compose override" in text.replace(
             "Do not create a compose override file", ""
@@ -138,7 +150,9 @@ def _problems(t: dict[str, str]) -> list[str]:
         ln
     ) in s38.splitlines():  # prose or fenced: nothing but the three checks may read the environment
         rest = re.sub("|".join(map(re.escape, _CHECKS)), "", ln)
-        if re.search(r"printenv|\bjq\b|\$DC config|inspect|grep|(?<![.\w])env\b", rest):
+        if _READERS.search(rest) or re.search(
+            r"printenv|\bjq\b|\$DC config|inspect|grep|(?<![.\w])env\b", rest
+        ):
             out.append(f"deploy 3.8: an environment reader outside the three checks: {ln[:50]}")
     for name, key in (
         ("research_job_running", "runs"),
@@ -154,6 +168,9 @@ def _problems(t: dict[str, str]) -> list[str]:
     ):
         if name not in t[key]:
             out.append(f"the code no longer has {name}")
+    for a, b in (("### 3.3 ", "### 3.4 "), ("### 3.4 ", "### 3.5 "), ("### 3.8 ", "\n---\n")):
+        if _EXIT not in " ".join(_section(t["deploy"], a, b).split()):  # SE-9794-04
+            out.append(f"deploy {a}: the .env parse-error sentence is missing")
     for name in ("env", "deploy", "brief", "claude", "cf2401", "config"):  # CR2-97104-02
         if _SET_BACK.search(" ".join(t[name].replace("\n#", "\n").split())):
             out.append(f"{name}: the old set-back instruction is back")
@@ -249,7 +266,7 @@ usually 10 to 25 s, up to a minute or more for a heavy strategy (75 s measured)
 **Empty output or any error is a FAIL**
 Keyless probes stay outside the 24 h window
 pass `-q` first,
-the oldest log line it read, then a count, then the grouped list
+Its output is the current time and the timestamp of the oldest log line it read, then a count, then the grouped list
 a first timestamp younger than 24 h means part of the day was not read
 After an api recreate, extend the watch by a day.
 Record the Node image digest at deploy
@@ -268,10 +285,21 @@ Do not create a compose override file for it. The line stays commented at the de
     "dep": """
 A research database session of the old api process can still hold a lock for a short time after a crash or a recreate.
 D12 still applies, so deploy a migration only with no live positions.
+the block below reads the last 300 lines of the api log once
+Its first line is the count of `latch_state_unknown` lines and must be `0`
+out=$($DC logs --tail 300 api 2>&1) || { echo "FAIL: logs read failed"; exit 1; }; [ -n "$out" ] || { echo "FAIL: no log lines read"; exit 1; }
+printf '%s\\n' "$out" | grep -c latch_state_unknown || true
+printf '%s\\n' "$out" | awk 'index($0, "\\"event\\": \\"container.created\\"") {n=NR; next} {l[NR]=$0} END {if (!n) print "note: no start marker in the last 300 lines; the whole tail is checked"; for (i=n+1; i<=NR; i++) if (tolower(l[i]) ~ /error|critical/) print l[i]; for (i=1; i<n; i++) if (tolower(l[i]) ~ /error|critical/) e++; if (e) print "earlier: " e " ERROR/CRITICAL line(s) before the last start"}' )
+It then prints nothing unexplained: it reads only the lines after the last start, the api's `"event": "container.created"` line
+`FAIL` means the log was not read: the boot is not checked.
+it also prints `earlier: N ERROR/CRITICAL line(s) before the last start` when there are such lines, without showing them
+If the check reports earlier lines, read them with `$DC logs --tail 300 api | grep -i -E 'error|critical'`; do not paste them into the deploy log or a chat: write only the count and the explanation.
 One or two `Exception terminating connection` ERROR lines right before a shutdown are the known cancel of a running research request at the end of the 25 s shutdown grace (CF-97-100). Before the last start, only the one or two `Exception terminating connection` lines within the 25 seconds before a planned stop are this known case; any other ERROR or CRITICAL line before the last start still needs an explanation
 """,  # noqa: E501
     "cf2401": """
-An in-flight backtest or optimisation can keep the shutdown waiting up to 25 s, during which stop, emergency stop and the kill switch are unreachable and the engines still run. Press the kill switch before the stop and check that no research request is in flight (no research request is in flight when `$DC exec -T api curl -fsS http://localhost:8000/metrics | grep '^trading_admission_slot_held '` prints a value of 0, or prints nothing).
+An in-flight backtest or optimisation can keep the shutdown waiting up to 25 s, during which stop, emergency stop and the kill switch are unreachable and the engines still run. Press the kill switch before the stop and check that no research request is in flight with the check below.
+if out=$($DC exec -T api curl -fsS --max-time 5 http://localhost:8000/metrics); then printf '%s\n' "$out" | grep '^trading_admission_slot_held ' || echo "absent: no research request since the last start"; else echo "FAIL: metrics not read"; fi
+A printed `trading_admission_slot_held 0.0` (the value 0) or `absent` means no research request is in flight; `1.0` means one is; `FAIL` means unknown: wait, or check the dashboard.
 """,  # noqa: E501
     "claude": """
 `JOB_MAX_BAR_SYMBOLS`, default 50 000, range 1 to 100 000)
@@ -360,6 +388,18 @@ deploy | a value outside that range makes it refuse to start ==> a value outside
 env | Write a plain whole number ==> Write any number
 deploy | printenv JOB_MAX_BAR_SYMBOLS | awk ==> printenv JOB_MAX_BAR_SYMBOLS #
 deploy | the ui depends on the api ==> the ui is independent
+deploy | It must print `ok`. ==> It must print `ok`. Read /proc/1/environ.
+deploy | It must print `ok`. ==> It must print `ok`. Run `sh -c true`.
+deploy | It must print `ok`. ==> It must print `ok`. Run `declare -p`.
+deploy | It must print `ok`. ==> It must print `ok`. Run `echo $JOB_MAX_BAR_SYMBOLS`.
+deploy | It must print `ok`. ==> It must print `ok`. Run `x=$JOB_MAX_BAR_SYMBOLS; echo $x`.
+deploy | It must print `ok`. ==> It must print `ok`. Run `docker compose -f x.yml config`.
+deploy | It must print `ok`. ==> It must print `ok`. Run `${DC} ps`.
+deploy | It must print `ok`. ==> It must print `ok`. Run `$DC -f x.yml config`.
+deploy | It must print `ok`. ==> It must print `ok`. Run `cat .env`.
+deploy | Write only `exit=N`, ==> Copy the error text,
+cf2401 | --max-time 5 ==> --max-time 50
+cf2401 | echo "FAIL: metrics not read" ==> echo "none"
 deploy | Before creating or promoting a live run on a host whose ==> Before running with a value above 50,000 on a host whose
 deploy | with no live run on the host ==> on the host
 deploy | .DB_APPLICATION_NAME] | @tsv' ==> .DB_APPLICATION_NAME] | @csv'
@@ -474,3 +514,51 @@ class TestOperatorDocs:
         assert old in text, old
         t[key] = text.replace(old, new, 1)
         assert _problems(t) != []
+
+    @pytest.mark.skipif(shutil.which("bash") is None, reason="bash is not installed")
+    def test_the_admission_slot_and_boot_checks_behave(self, tmp_path: Path) -> None:
+        t = _texts()
+        slot = re.search(r"^\s*(if out=.*; fi)$", t["cf2401"], re.M)[1]  # type: ignore[index]
+        boot = re.search(
+            r"```bash\n(  \( set -o pipefail.*?latch_state_unknown.*?)\n  ```", t["deploy"], re.S
+        )[1]  # type: ignore[index]
+        dc = tmp_path / "dc"
+        dc.write_text(  # curl exits $FAKE_RC; without "--max-time 5" the stub says so
+            '#!/bin/bash\n[ "$1" != exec ] || [[ "$*" == *"--max-time 5 "* ]] || '
+            "{ echo no-timeout; exit 0; }\n"
+            '[ -z "$FAKE_RC" ] || exit "$FAKE_RC"\n[ -z "$FAKE_WARN" ] || echo "warning: x" >&2\n'
+            '[ "$1" != logs ] || { [ -e "$FAKE.n" ] && exit 0; touch "$FAKE.n"; }\ncat "$FAKE"\n'
+        )
+        dc.chmod(0o755)
+
+        def run(cmd: str, body: str, **extra: str) -> str:
+            (tmp_path / "f").write_text(body)
+            (tmp_path / "f.n").unlink(
+                missing_ok=True
+            )  # the stub answers a second logs call with nothing
+            env = {"PATH": os.environ["PATH"], "DC": str(dc), "FAKE": str(tmp_path / "f"), **extra}
+            return subprocess.run(  # noqa: S603 - fixed argv, test-owned script text
+                [shutil.which("bash") or "bash", "-c", cmd], env=env, capture_output=True, text=True
+            ).stdout
+
+        g = "# TYPE trading_admission_slot_held gauge\ntrading_admission_slot_held "
+        assert run(slot, g + "0.0\n") == "trading_admission_slot_held 0.0\n"
+        assert run(slot, g + "1.0\n") == "trading_admission_slot_held 1.0\n"
+        assert run(slot, "trading_other 1.0\n").startswith("absent: no research request")
+        assert all(
+            run(slot, "", FAKE_RC=rc) == "FAIL: metrics not read\n" for rc in "7 22 28".split()
+        )
+        z, m = "0\n", '{"event": "container.created"}'
+        early = "earlier: {} ERROR/CRITICAL line(s) before the last start\n"
+        assert run(boot, f"ERROR old\n{m}\nERROR new\nok\n") == z + "ERROR new\n" + early.format(1)
+        assert run(boot, f"ERROR old\n{m}\nok\n") == z + early.format(1)  # only before: counted
+        assert run(boot, f"{m}\nERROR a\n{m}\nok\n") == z + early.format(1)  # the last start wins
+        assert run(boot, f"ERROR a\nCRITICAL b\n{m}\nok\n") == z + early.format(2)
+        assert run(boot, "CRITICAL x\nok\n").endswith("is checked\nCRITICAL x\n")  # no marker
+        assert run(boot, f"latch_state_unknown\n{m}\nlatch_state_unknown\n") == "2\n"  # one read
+        spoof = '{"event": "GET /container.created HTTP/1.1"}'  # a request path is not a start
+        assert run(boot, f"{m}\nERROR a\n{spoof}\nok\n") == z + "ERROR a\n"
+        assert run(boot, "") == "FAIL: no log lines read\n"
+        assert run(boot, "ok\n", FAKE_RC="1") == "FAIL: logs read failed\n"
+        assert run(boot, "ok\n", DC="") == ""  # DC unset: the guard stops it, nothing on stdout
+        assert run(boot, f"ERROR a\n{m}\nok\n", FAKE_WARN="1") == z + early.format(1)  # stderr

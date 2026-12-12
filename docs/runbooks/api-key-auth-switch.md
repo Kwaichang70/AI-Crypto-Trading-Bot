@@ -213,11 +213,12 @@ q 'increase(api_auth_shadow_total{result="missing"}[24h])' )
 curl -s 'http://127.0.0.1:9090/api/v1/query?query=api_auth_shadow_total' | jq -r '.data.result[] | "\(.metric.result) \(.value[1])"'
 ```
 
-**G3, 24 h log window.** First the retention check: the oldest line must be at least 24 h old (the first line shows a timestamp; if it is younger, wait). Then the count, which must be `0`; any line is listed grouped by path, method and reason (no key value is ever logged):
+**G3, 24 h log window.** First the retention check: the oldest line must be at least 24 h old (the first line shows the current time and the timestamp of the oldest line read; if that timestamp is younger than 24 h, wait). `oldest line read: unknown` counts as FAIL: the read does not prove that the log covers the period being checked. Then the count, which must be `0`; any line is listed grouped by path, method and reason (no key value is ever logged):
 
 ```bash
 ( set -eo pipefail; : "${DC:?DC is not set}"
-first=$($DC logs --timestamps api | sed -n 1p | cut -c1-60) || { echo "FAIL: logs read failed"; exit 1; }; [ -n "$first" ] || { echo "FAIL: no log"; exit 1; }; echo "$first"
+first=$($DC logs --timestamps api | sed -n 1p) || { echo "FAIL: logs read failed"; exit 1; }; [ -n "$first" ] || { echo "FAIL: no log"; exit 1; }
+ts=$(printf '%s\n' "$first" | awk 'match($0, /[0-9]+-[0-9]+-[0-9]+T[0-9:.]+Z/) {print substr($0, RSTART, RLENGTH)}'); echo "now $(date -u +%FT%TZ); oldest line read: ${ts:-unknown}"
 out=$($DC logs --since 24h api) || { echo "FAIL: logs read failed"; exit 1; }; [ -n "$out" ] || { echo "FAIL: no log lines in 24 h"; exit 1; }
 printf '%s\n' "$out" | grep -c 'auth.would_reject' || true
 printf '%s\n' "$out" | grep 'auth.would_reject' | sed 's/^[^{]*//' | jq -r '"\(.path) \(.method) \(.reason)"' | sort | uniq -c || true )
@@ -298,8 +299,10 @@ The `Digest:` line is the base image's multi-arch digest at deploy time. Pinning
 ### 8.5 Checks after the flip (all must hold)
 
 ```bash
-$DC logs --since 10m api 2>&1 | grep -c 'environment=production refused'    # expected 0 (a count above 0: the api refused to start; read the rule it names)
-$DC logs --since 10m api 2>&1 | grep -c 'api.auth_disabled'                 # expected 0
+( set -eo pipefail; : "${DC:?DC is not set}"
+out=$($DC logs --since 10m api 2>&1) || { echo "FAIL: logs read failed"; exit 1; }
+printf '%s\n' "$out" | grep -c 'environment=production refused' || true    # expected 0 (a count above 0: the api refused to start; read the rule it names)
+printf '%s\n' "$out" | grep -c 'api.auth_disabled' || true )              # expected 0
 curl -s -o /dev/null -w '%{http_code}\n' https://<host>/api/v1/runs        # no key: expected 401
 unset API_KEY ADMIN_KEY
 API_KEY=$(grep -E '^API_KEY=' "$DEPLOY_DIR/.env" | tail -n1 | cut -d= -f2- | tr -d "\r\"'")
@@ -324,12 +327,12 @@ A failed check: roll back (Part 2, section 9, of this document) unless the cause
 
 ### 8.6 Post-flip watch (7 days)
 
-For 7 days after the flip, once a day, count the `401` answers the api gave in the last 24 h, grouped by path and method. Each one is logged as `auth.missing_key` or `auth.invalid_key` with its `path` and `method`; no key value is ever logged. A failed or empty log read is a `FAIL`, as in 7.1, the first line printed is the oldest line the read covered, and a clean day then prints `0` before the (then empty) grouped list:
+For 7 days after the flip, once a day, count the `401` answers the api gave in the last 24 h, grouped by path and method. Each one is logged as `auth.missing_key` or `auth.invalid_key` with its `path` and `method`; no key value is ever logged. A failed or empty log read is a `FAIL`, as in 7.1. `oldest line read: unknown` counts as FAIL: the read does not prove that the log covers the period being checked. In a clean read the first line printed is the current time and the timestamp of the oldest line the read covered, and a clean day then prints `0` before the (then empty) grouped list:
 
 ```bash
 ( set -eo pipefail; : "${DC:?DC is not set}"
 out=$($DC logs --timestamps --since 24h api) || { echo "FAIL: logs read failed"; exit 1; }; [ -n "$out" ] || { echo "FAIL: no log lines in 24 h"; exit 1; }
-printf '%s\n' "$out" | sed -n 1p | cut -c1-60
+ts=$(printf '%s\n' "$out" | sed -n 1p | awk 'match($0, /[0-9]+-[0-9]+-[0-9]+T[0-9:.]+Z/) {print substr($0, RSTART, RLENGTH)}'); echo "now $(date -u +%FT%TZ); oldest line read: ${ts:-unknown}"
 printf '%s\n' "$out" | grep -cE 'auth\.(missing|invalid)_key' || true
 printf '%s\n' "$out" | grep -E 'auth\.(missing|invalid)_key' | sed 's/^[^{]*//' | jq -R -r 'fromjson? | "\(.path) \(.method)"' | sort | uniq -c || true )
 ```

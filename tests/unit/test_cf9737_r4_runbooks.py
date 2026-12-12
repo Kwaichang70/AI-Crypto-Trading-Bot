@@ -336,7 +336,7 @@ echo RUN-OK
 echo "FAIL: no answer for $1"
 echo "$v"
 echo "FAIL: no log"
-echo "$first"
+echo "now $(date -u +%FT%TZ)
 echo "FAIL: no log lines in 24 h"
 echo "FAIL: logs read failed"
 """
@@ -385,7 +385,8 @@ printenv ENVIRONMENT TRADING_ENVIRONMENT REQUIRE_API_AUTH | wc -l           # de
 '.services.api.environment.ENVIRONMENT'                  # expected: production
 '.services.api.environment.REQUIRE_API_AUTH'              # expected: true
 https://<host>/api/v1/runs        # no key: expected 401
-grep -c 'api.auth_disabled'                 # expected 0
+grep -c 'api.auth_disabled' || true )              # expected 0
+out=$($DC logs --since 10m api 2>&1) || { echo "FAIL: logs read failed"; exit 1; }
 unset API_KEY ADMIN_KEY<NL>API_KEY=$(grep
 unset API_KEY ADMIN_KEY; rm -f "$OUT"
 docker buildx imagetools inspect node:20.20.2-alpine3.23
@@ -409,8 +410,8 @@ q 'increase(api_auth_shadow_total{result="reject"}[24h])'
 q 'increase(api_auth_shadow_total{result="missing"}[24h])'
 `reject` and `missing` are **unchanged**
 $DC logs --timestamps api
-first=$($DC logs --timestamps api | sed -n 1p | cut -c1-60) || { echo "FAIL: logs read failed"; exit 1; }
-echo "$first"<NL>out=$($DC logs --since 24h api) || { echo "FAIL: logs read failed"; exit 1; }; [ -n "$out" ]
+first=$($DC logs --timestamps api | sed -n 1p) || { echo "FAIL: logs read failed"; exit 1; }
+ts=$(printf '%s\n' "$first" | awk 'match($0, /[0-9]+-[0-9]+-[0-9]+T[0-9:.]+Z/) {print substr($0, RSTART, RLENGTH)}'); echo "now $(date -u +%FT%TZ); oldest line read: ${ts:-unknown}"<NL>out=$($DC logs --since 24h api) || { echo "FAIL: logs read failed"; exit 1; }; [ -n "$out" ]
 jq -r '"\(.path) \(.method) \(.reason)"'
 v=$(curl -s -G 'http://127.0.0.1:9090/api/v1/query' --data-urlencode "query=$1" | jq -r '.data.result[].value[1]') && [ -n "$v" ] || { echo "FAIL: no answer for $1"; return 1; }
 grep -c 'auth.would_reject'
@@ -419,8 +420,11 @@ sort | uniq -c
 ### 8.6 Post-flip watch (7 days)
 grouped by path and method
 : "${DC:?DC is not set}"<NL>out=$($DC logs --timestamps --since 24h api) || { echo "FAIL: logs read failed"; exit 1; }
-printf '%s\n' "$out" | sed -n 1p | cut -c1-60<NL>printf '%s\n' "$out" | grep -cE
-the first line printed is the oldest line the read covered
+ts=$(printf '%s\n' "$out" | sed -n 1p | awk 'match($0, /[0-9]+-[0-9]+-[0-9]+T[0-9:.]+Z/) {print substr($0, RSTART, RLENGTH)}'); echo "now $(date -u +%FT%TZ); oldest line read: ${ts:-unknown}"<NL>printf '%s\n' "$out" | grep -cE
+the first line printed is the current time and the timestamp of the oldest line the read covered
+the first line shows the current time and the timestamp of the oldest line read
+wait). `oldest line read: unknown` counts as FAIL: the read does not prove that the log covers the period being checked.
+as in 7.1. `oldest line read: unknown` counts as FAIL: the read does not prove that the log covers the period being checked.
 After an api recreate, extend the watch by a day.
 grep -E 'auth\.(missing|invalid)_key'
 grep -cE 'auth\.(missing|invalid)_key' || true
@@ -511,6 +515,10 @@ $DC up -d --build api ui
         assert warned.returncode != 0 and not re.search(r"^0$", warned.stdout, re.M)
         quiet = run(str(fake), "2026-12-02T00:00:00Z api | ok\n")
         assert quiet.returncode == 0 and re.search(r"^0$", quiet.stdout, re.M)
+        assert (
+            "oldest line read: 2026-12-02T00:00:00Z" in quiet.stdout
+            and "api | ok" not in quiet.stdout
+        )
         found = run(str(fake), "x | " + hit + "\n")
         assert found.returncode == 0 and "/a GET missing" in found.stdout
         bad = tmp_path / "bad_dc"
@@ -544,12 +552,40 @@ $DC up -d --build api ui
         warned = run("", FAKE_WARN="1")  # a compose warning on an empty read is not a clean day
         assert warned.returncode == 1 and "FAIL: no log lines" in warned.stdout
         clean = run("2026-12-03T00:00:00Z api | ok\n")
-        assert clean.returncode == 0 and clean.stdout.splitlines()[0].startswith("2026-12-03T00")
+        assert clean.returncode == 0 and clean.stdout.splitlines()[0].endswith(
+            "oldest line read: 2026-12-03T00:00:00Z"
+        )
         assert clean.stdout.split()[-1] == "0"  # the first timestamp, then the count
         hit = '{"event":"auth.missing_key","path":"/a","method":"GET"}'
         found = run(f"api | {hit}\napi | {hit}\napi | not json auth.invalid_key\n")
         assert found.returncode == 0 and found.stdout.split()[-4:] == ["3", "2", "/a", "GET"]
-        assert found.stdout.splitlines()[0].startswith("api | {")  # the oldest line read
+        assert found.stdout.splitlines()[0].endswith(
+            "oldest line read: unknown"
+        )  # no timestamp, no payload
+        leak = run(
+            "2026-12-03T00:00:00Z api | 203.0.113.9 GET /x\n"
+        )  # only the timestamp is printed
+        assert "203.0.113.9" not in leak.stdout
+
+    @needs_bash
+    def test_the_85_log_checks_fail_instead_of_printing_zero(
+        self, part: str, tmp_path: Path
+    ) -> None:
+        block = next(b for b in _fences(part) if "environment=production refused" in b)
+        dc = tmp_path / "dc"
+        dc.write_text('#!/bin/bash\n[ -n "$FAKE_FAIL" ] && exit 1\ncat "$FAKE_LOG"\n')
+        dc.chmod(0o755)
+        (tmp_path / "log").write_text("api | environment=production refused\napi | ok\n")
+        env = {"PATH": os.environ["PATH"], "DC": str(dc), "FAKE_LOG": str(tmp_path / "log")}
+        sub = "\n".join(block.splitlines()[:4])  # the two counts, before the curl lines
+        seen = _bash("-c", sub, env=env, cwd=tmp_path)
+        assert seen.stdout.split() == ["1", "0"] and seen.returncode == 0
+        (tmp_path / "log").write_text("api | ok\n")  # nothing found: 0 and 0, and still exit 0
+        quiet = _bash("-c", sub, env=env, cwd=tmp_path)
+        assert quiet.stdout.split() == ["0", "0"] and quiet.returncode == 0
+        failed = _bash("-c", sub, env={**env, "FAKE_FAIL": "1"}, cwd=tmp_path)
+        assert failed.returncode == 1 and "FAIL: logs read failed" in failed.stdout
+        assert "DC is not set" in _bash("-c", sub, env={"PATH": env["PATH"]}, cwd=tmp_path).stderr
 
     @needs_bash
     @pytest.mark.skipif(shutil.which("jq") is None, reason="jq is not installed")
