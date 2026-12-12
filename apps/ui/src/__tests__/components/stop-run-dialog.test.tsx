@@ -325,3 +325,38 @@ describe("StopRunDialog — WP17b-S-R2-02 (round 3 regression): string/non-objec
     expect(screen.getByRole("button", { name: "Cancel" })).not.toBeDisabled();
   });
 });
+
+async function stopWith(response: () => Promise<Response>) {
+  global.fetch = jest.fn(response) as unknown as typeof fetch;
+  render(<StopRunDialog run={makeRun()} positions={[]} onClose={jest.fn()} onStopped={jest.fn()} />);
+  fireEvent.click(screen.getByLabelText(/Flatten \(sell everything\)/i));
+  fireEvent.click(screen.getByRole("button", { name: "Stop Run" }));
+}
+
+describe("StopRunDialog — a stop that outlasts the dashboard (CF-97-75)", () => {
+  const HINT =
+    "The dashboard got no answer to the stop. The stop may still be running, may already have finished, or may not have reached the server: " +
+    "check the run's status before trying again. During a live incident, follow the operator fallback " +
+    "(runbook: dashboard cannot stop a run), which starts with the kill switch.";
+
+  it.each([
+    ["the BFF's 504 upstream_timeout", () => Promise.resolve(fakeJsonResponse({ error: "upstream_timeout" }, 504))],
+    ["the browser's own timeout (status 0)", () => Promise.reject(new DOMException("aborted", "AbortError"))],
+    ["a plain network failure (status 0, not a timeout)", () => Promise.reject(new TypeError("Failed to fetch"))],
+  ])("%s shows the run-status and operator-fallback hint, and Stop stays usable", async (_name, response) => {
+    await stopWith(response);
+    expect(await screen.findByText(HINT)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Stop Run" })).not.toBeDisabled();
+  });
+
+  it.each([
+    [504, { error: "upstream_unreachable" }, "Gateway timeout — the API took too long to respond."],
+    [504, "plain text", "Gateway timeout — the API took too long to respond."],
+    [502, { error: "upstream_timeout" }, "Bad gateway — the API is unreachable."],
+    [500, null, "Internal server error — the API encountered an unexpected error."],
+  ])("a %i with body %j keeps the generic message", async (status, body, generic) => {
+    await stopWith(() => Promise.resolve(fakeJsonResponse(body, status)));
+    expect(await screen.findByText(generic)).toBeInTheDocument();
+    expect(screen.queryByText(HINT)).not.toBeInTheDocument();
+  });
+});

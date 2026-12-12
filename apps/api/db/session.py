@@ -125,6 +125,7 @@ def _build_engine() -> AsyncEngine:
         max_overflow=settings.db_max_overflow,
         pool_timeout=settings.db_pool_timeout,
         echo=settings.debug,
+        connect_args={"server_settings": {"application_name": settings.db_application_name}},
     )
     logger.debug(
         "db.engine_created",

@@ -19,6 +19,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from api.db import research_tx
 from api.services.idempotency import prune_expired_idempotency_keys
 
 
@@ -31,11 +32,16 @@ class _FakeSession:
     """One fake session per ``async with session_factory() as session`` --
     each call to ``execute`` pops the next scripted rowcount."""
 
-    def __init__(self, rowcounts: list[int]) -> None:
+    def __init__(self, rowcounts: list[int], order: list[str]) -> None:
         self._rowcounts = rowcounts
+        self._order = order
         self.commit = AsyncMock()
 
     async def execute(self, *_args: Any, **_kwargs: Any) -> _FakeResult:
+        if _args and _args[0] is research_tx._SET:  # CF-97-24(4)(b): no rowcount consumed
+            self._order.append("timeout")
+            return _FakeResult(0)
+        self._order.append("delete")
         rowcount = self._rowcounts.pop(0)
         return _FakeResult(rowcount)
 
@@ -54,11 +60,12 @@ class _FakeSessionFactory:
     def __init__(self, rowcounts: list[int]) -> None:
         self._rowcounts = list(rowcounts)
         self.call_count = 0
+        self.order: list[str] = []
 
     def __call__(self) -> _FakeSession:
         self.call_count += 1
         # Each batch pops exactly one rowcount off the front.
-        session = _FakeSession(self._rowcounts)
+        session = _FakeSession(self._rowcounts, self.order)
         return session
 
 
@@ -68,6 +75,7 @@ async def test_single_batch_below_limit_stops_after_one_round() -> None:
     deleted = await prune_expired_idempotency_keys(factory, ttl_hours=24, batch=1000)
     assert deleted == 25
     assert factory.call_count == 1
+    assert factory.order == ["timeout", "delete"] * factory.call_count
 
 
 @pytest.mark.asyncio
@@ -76,6 +84,7 @@ async def test_zero_rows_deleted_stops_after_one_round() -> None:
     deleted = await prune_expired_idempotency_keys(factory, ttl_hours=24, batch=1000)
     assert deleted == 0
     assert factory.call_count == 1
+    assert factory.order == ["timeout", "delete"] * factory.call_count
 
 
 @pytest.mark.asyncio
@@ -85,6 +94,7 @@ async def test_multiple_full_batches_then_partial_sums_total() -> None:
     deleted = await prune_expired_idempotency_keys(factory, ttl_hours=24, batch=1000)
     assert deleted == 2500
     assert factory.call_count == 3
+    assert factory.order == ["timeout", "delete"] * factory.call_count
 
 
 @pytest.mark.asyncio
@@ -96,3 +106,4 @@ async def test_exactly_batch_sized_round_requires_one_more_empty_round() -> None
     deleted = await prune_expired_idempotency_keys(factory, ttl_hours=24, batch=1000)
     assert deleted == 1000
     assert factory.call_count == 2
+    assert factory.order == ["timeout", "delete"] * factory.call_count

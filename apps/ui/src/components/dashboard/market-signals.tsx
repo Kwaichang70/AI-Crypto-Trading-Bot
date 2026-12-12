@@ -4,7 +4,7 @@
  * MarketSignals — client component that displays the current cached values
  * from all market signal sources (Fear & Greed, CoinGecko, FRED, Whale Alert).
  *
- * Polls the unauthenticated GET /api/v1/signals/current endpoint every 60 s
+ * Polls GET /api/v1/signals/current (via the BFF, which adds the key) every 60 s
  * so the dashboard stays reasonably fresh without hammering backend caches.
  *
  * Design notes

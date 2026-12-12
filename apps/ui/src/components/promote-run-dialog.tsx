@@ -28,6 +28,7 @@
 
 import { useState } from "react";
 import { promoteRun } from "@/lib/api";
+import { describeRefusal } from "@/lib/api-refusals";
 import type { Run } from "@/lib/types";
 import { LiveConfirmDialog } from "@/components/live-confirm-dialog";
 import { ExitConfigErrorPanel } from "@/components/exit-config-error-panel";
@@ -119,7 +120,8 @@ export function PromoteRunDialog({ sourceRunId, onClose, onPromoted }: PromoteRu
 
       // Every other code (403, WP1.3a 422, 404 source not found, ...) keeps
       // the key and falls through to the existing panel.
-      setErrorMessage(result.error.message);
+      // CF-97-108: 409 research_job_running (Retry-After 5): a large research job is finishing a step.
+      setErrorMessage(describeRefusal(result.error.detail, ["research_job_running"]) ?? result.error.message);
       setErrorDetail(result.error.detail);
     } finally {
       setLoading(false);

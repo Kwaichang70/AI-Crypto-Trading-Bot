@@ -53,6 +53,8 @@ from fastapi import HTTPException
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from api.db.research_tx import research_tx
+
 if TYPE_CHECKING:
     pass
 
@@ -534,7 +536,7 @@ async def prune_expired_idempotency_keys(
     the total number of rows deleted."""
     total = 0
     while True:
-        async with session_factory() as session:
+        async with session_factory() as session, research_tx(session, "idempotency_prune"):
             result = await session.execute(
                 _SQL_PRUNE, {"ttl": ttl_hours, "batch": batch}
             )

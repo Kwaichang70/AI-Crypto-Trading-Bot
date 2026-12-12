@@ -10,8 +10,22 @@
 # Build:
 #   docker build -f infra/Dockerfile.api -t crypto-trading-bot/api:local .
 #
-# Run standalone (dev):
-#   docker run --env-file .env -p 8000:8000 crypto-trading-bot/api:local
+# Run standalone (dev only, never with the production .env):
+#   docker run --env-file ./dev.env -p 8000:8000 crypto-trading-bot/api:local
+#   where ./dev.env is a separate file that holds only the variables the api reads and no key
+#   of the ui, or pass single variables with `-e NAME` (the value comes from your shell).
+#
+# NEVER `docker run --env-file <production .env>` (CF-97-37 R4):
+#   - it hands the container every secret in that file (the ui's raw API_KEY, NEXTAUTH_SECRET,
+#     the Google OAuth secret, the exchange keys), not just the api's own;
+#   - it bypasses the compose mapping: compose turns TRADING_ENVIRONMENT into ENVIRONMENT and
+#     supplies the R4 defaults (production, REQUIRE_API_AUTH=true). With --env-file the api
+#     sees only what the file says (and the code defaults: ENVIRONMENT=development, auth off),
+#     so a container with exchange credentials can come up with an OPEN API;
+#   - Docker keeps quotes and inline comments in --env-file values, so a value can differ
+#     from what compose reads from the same file.
+# Use `docker compose -f infra/docker-compose.yml up api` instead: it applies the mapping and
+# the fail-closed production checks.
 # =============================================================================
 
 ARG PYTHON_VERSION=3.11

@@ -18,12 +18,18 @@
 #       For pure client-side fetching, supply the correct value at build time.
 # =============================================================================
 
-ARG NODE_VERSION=20
+# CF-97-37 R4: exact Node tag, no floating `20`. undici 7.30.2 (apps/ui/package.json, used by the
+# BFF) needs Node >= 20.18.1 (its "engines" entry in apps/ui/package-lock.json); a pin test reads
+# both and compares. Node 20 is end-of-life: the newest 20.x is 20.20.2 (see the 37-D report for
+# the Node 22 question). Alpine is pinned too, so a rebuild does not change the base silently.
+# The multi-arch digest is NOT pinned here (it could not be verified from the build environment).
+ARG NODE_VERSION=20.20.2
+ARG ALPINE_VERSION=3.23
 
 # -----------------------------------------------------------------------------
-# Stage 1: base — pinned Alpine Node image, npm cache config
+# Stage 1: base — Node image pinned by exact tag (see ARG NODE_VERSION above), npm cache config
 # -----------------------------------------------------------------------------
-FROM node:${NODE_VERSION}-alpine AS base
+FROM node:${NODE_VERSION}-alpine${ALPINE_VERSION} AS base
 
 # Install minimal OS deps needed across all stages
 RUN apk add --no-cache libc6-compat curl
@@ -100,7 +106,7 @@ RUN npm run build
 # Stage 4: runner — production-slim image
 # Only the standalone output and public assets are copied
 # -----------------------------------------------------------------------------
-FROM node:${NODE_VERSION}-alpine AS runner
+FROM node:${NODE_VERSION}-alpine${ALPINE_VERSION} AS runner
 
 # Install curl for the HEALTHCHECK
 RUN apk add --no-cache curl
