@@ -33,7 +33,7 @@ const isPlainObject = (v: unknown): v is Record<string, unknown> =>
 function maxBarSymbols(raw: unknown): number | undefined {
   const inner = isPlainObject(raw) && "detail" in raw ? raw.detail : raw;
   const n = isPlainObject(inner) ? inner.max_bar_symbols : undefined;
-  return typeof n === "number" && Number.isFinite(n) && n > 0 ? n : undefined;
+  return typeof n === "number" && Number.isSafeInteger(n) && n > 0 ? n : undefined;
 }
 
 function reasonOf(raw: unknown): string | undefined {

@@ -29,7 +29,10 @@ import fs from "fs";
 import path from "path";
 
 const APP = path.resolve(__dirname, "../../app");
-const ALLOWED = "api/auth/[...nextauth]/route.ts";
+// Exact relative paths (under the router root) that may sit under a session-free prefix. No glob,
+// wildcard or directory prefix (the test below rejects them); add a path with the reason in the review.
+const ALLOWED: readonly string[] = ["api/auth/[...nextauth]/route.ts"];
+const isExactPath = (entry: string) => !/[*?{}]|^\/|\/$/.test(entry) && /\.[a-z]+$/.test(entry);
 
 /**
  * The URL segments a file under `src/app` can serve, after the App Router's file-system
@@ -76,7 +79,7 @@ function offenders(files: string[]): string[] {
     // second when the first is `api`, can match `/favicon.icox`, `/_nextfoo` or `/api/authx`.
     const dynamicFirst = first.startsWith("[");
     const dynamicAfterApi = first === "api" && second.startsWith("[");
-    return (underAuth && file !== ALLOWED) || underFree || dynamicFirst || dynamicAfterApi;
+    return (underAuth && !ALLOWED.includes(file)) || underFree || dynamicFirst || dynamicAfterApi;
   });
 }
 
@@ -94,7 +97,8 @@ function failIfAny(where: string, found: string[], todo: string): void {
 }
 
 function assertNoOffenders(where: string, files: string[]): void {
-  failIfAny(where, offenders(files), `move or rename the route, or make the exception explicit as described above (${where}).`);
+  const kind = where === "public/" ? "file" : "route";
+  failIfAny(where, offenders(files), `move or rename the ${kind}, or add its exact path to \`ALLOWED\` in this test, with the reason in the review (${where}).`);
 }
 
 /** `existing` are the router-root directories that exist and must not (absolute or relative). */
@@ -111,9 +115,21 @@ const walk = (dir: string, base = ""): string[] =>
 describe("no route under a prefix next-auth's middleware skips (CF-97-61)", () => {
   it("the real app tree has the next-auth catch-all and nothing else there", () => {
     const files = walk(APP);
-    expect(files).toContain(ALLOWED);
+    for (const entry of ALLOWED) expect(files).toContain(entry);
     assertNoOffenders("src/app", files);
   });
+
+  it("ALLOWED holds exact relative paths only, each once", () => {
+    expect(ALLOWED.every(isExactPath)).toBe(true);
+    expect(new Set(ALLOWED).size).toBe(ALLOWED.length);
+  });
+
+  it.each(["api/auth/*", "api/**/route.ts", "api/auth/", "/api/auth/x.ts", "api/auth", "api/{a,b}.ts", "api/au?h/x.ts"])(
+    "%s is not an exact path",
+    (entry) => {
+      expect(isExactPath(entry)).toBe(false);
+    },
+  );
 
   it("public/ holds no file whose URL is under a session-free prefix", () => {
     // Files in public/ are served at their path; the matcher also skips /favicon.ico, so a
@@ -154,6 +170,7 @@ describe("no route under a prefix next-auth's middleware skips (CF-97-61)", () =
     "api/auth-foo/page.tsx",
     "api/auth/other/route.ts",
     "api/auth/[...nextauth]/extra.ts",
+    "api/auth/[...nextauth]/route.tsx",
     "api/auth/route.ts",
     "favicon.ico/route.ts",
     "favicon.icox/page.tsx",
@@ -163,7 +180,7 @@ describe("no route under a prefix next-auth's middleware skips (CF-97-61)", () =
     "(group)/favicon.ico/page.tsx",
     "(a)/(b)/_next/route.ts",
   ])("a planted %s is an offender", (planted) => {
-    expect(offenders([ALLOWED, "runs/page.tsx", planted])).toEqual([planted]);
+    expect(offenders([...ALLOWED, "runs/page.tsx", planted])).toEqual([planted]);
   });
 
   it.each([
@@ -216,7 +233,7 @@ describe("the failure messages tell a developer what to do (CR-6061-01, SE-9760-
   };
 
   it("an app-tree offender: the rule, the path and the allow-list guidance", () => {
-    const m = message(() => assertNoOffenders("src/app", [ALLOWED, "favicon.ico", "runs/page.tsx", "api/authx/route.ts"]));
+    const m = message(() => assertNoOffenders("src/app", [...ALLOWED, "favicon.ico", "runs/page.tsx", "api/authx/route.ts"]));
     expect(m).toContain("Files under `favicon.ico*`, `_next*` and `api/auth*` are answered without a session check");
     expect(m).toContain("next-auth's middleware returns early for those prefixes");
     expect(m).toContain("Offending in src/app:\n  - favicon.ico\n  - api/authx/route.ts");
@@ -238,8 +255,15 @@ describe("the failure messages tell a developer what to do (CR-6061-01, SE-9760-
     expect(m).toContain("(public/)");
   });
 
+  it("the message names the kind of node and where to add an exception", () => {
+    const publicMsg = message(() => assertNoOffenders("public/", ["favicon.ico"]));
+    expect(publicMsg).toContain("move or rename the file, or add its exact path to `ALLOWED` in this test, with the reason in the review");
+    const appMsg = message(() => assertNoOffenders("src/app", ["api/authx/route.ts"]));
+    expect(appMsg).toContain("move or rename the route, or add its exact path to `ALLOWED`");
+  });
+
   it("nothing offending: no error", () => {
-    expect(message(() => assertNoOffenders("src/app", [ALLOWED, "runs/[id]/page.tsx"]))).toBe("");
+    expect(message(() => assertNoOffenders("src/app", [...ALLOWED, "runs/[id]/page.tsx"]))).toBe("");
     expect(message(() => assertNoOtherRoots([]))).toBe("");
   });
 });

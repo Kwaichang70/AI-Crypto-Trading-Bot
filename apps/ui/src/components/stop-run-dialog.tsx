@@ -109,6 +109,15 @@ function unwrapDetail(raw: unknown): StopErrorDetail | undefined {
     : undefined;
 }
 
+// CF-97-75: no answer came: the BFF answered 504 upstream_timeout, or the browser gave up or lost the
+// connection (status 0). The stop may be running, finished, or never have reached the server.
+const STOP_TIMED_OUT =
+  "The dashboard got no answer to the stop. The stop may still be running, may already have finished, or may not have reached the server: " +
+  "check the run's status before trying again. During a live incident, follow the operator fallback " +
+  "(runbook: dashboard cannot stop a run), which starts with the kill switch.";
+const isStopTimeout = (e: { status: number; detail?: unknown }) =>
+  e.status === 0 || (e.status === 504 && (e.detail as { error?: unknown } | null)?.error === "upstream_timeout");
+
 interface StopRunDialogProps {
   run: Run;
   positions: readonly Position[];
@@ -183,6 +192,8 @@ export function StopRunDialog({ run, positions, onClose, onStopped }: StopRunDia
         setErrorMessage(
           "This run has no live engine in this process — flatten cannot run. Stop without flatten instead.",
         );
+      } else if (isStopTimeout(result.error)) {
+        setErrorMessage(STOP_TIMED_OUT);
       } else {
         setErrorMessage(result.error.message);
       }

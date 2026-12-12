@@ -1,4 +1,6 @@
 /** CF-97-80: describeRefusal maps the three research-refusal codes; everything else is left to the caller. */
+import fs from "fs";
+import path from "path";
 import { describeRefusal, type RefusalCode } from "@/lib/api-refusals";
 
 const ALL: RefusalCode[] = ["kill_switch_active", "job_too_large", "aborted_kill_switch", "research_job_running", "aborted_live_run"];
@@ -8,6 +10,14 @@ const REASONS: [string, string][] = [
   ["live_state_unknown", "The server could not check whether a live run is active, so research is limited to 50,000 bar-symbols (bars × symbols). Reduce the date range or the number of symbols, or try again in a couple of minutes."],
 ];
 const env = (detail: unknown) => ({ detail });
+// D-107 policy: no UI text tells anyone to clear, reset, turn off or disable the kill switch
+// ("Run it again after the kill switch is cleared" is a condition, not an instruction).
+const VERBS = "clear(?:ing)?|reset(?:ting)?|releas(?:e|ing)|disabl(?:e|ing)|deactivat(?:e|ing)|unlock(?:ing)?|lift(?:ing)?|turn(?:ing)?|(?<!kill[- ])switch(?:ing)?";
+const INSTRUCTS_CLEARING = new RegExp(`\\b(?:${VERBS})\\b[^.]*\\bkill[- ]switch\\b|\\bkill[- ]switch\\b[^.]*\\b(?:${VERBS})\\b`, "i");
+// The codes and reasons come from the source of describeRefusal, so a text added later is covered too.
+const SOURCE = fs.readFileSync(path.resolve(__dirname, "../../lib/api-refusals.ts"), "utf8");
+const CODES = [...SOURCE.matchAll(/^\s*case "(\w+)":/gm)].map((m) => m[1] as string);
+const REASONS_IN_SOURCE = [...(/LIVE_REASONS[^{]*\{([^}]*)\}/.exec(SOURCE)?.[1] ?? "").matchAll(/^\s*(\w+):/gm)].map((m) => m[1] as string);
 
 describe("describeRefusal", () => {
   it("kill_switch_active: says research is refused while the switch is on, and does not tell anyone to clear it", () => {
@@ -30,6 +40,11 @@ describe("describeRefusal", () => {
       expect(m).toBe("This request is too large for the server's limit. Reduce the date range or the number of symbols.");
     },
   );
+
+  it.each([1.5, 1234.5, 5e-324, 1e308, 2 ** 53])("job_too_large with a non-integer or unsafe limit (%p) says no number", (limit) => {
+    const m = describeRefusal(env({ code: "job_too_large", max_bar_symbols: limit }), ALL);
+    expect(m).toBe("This request is too large for the server's limit. Reduce the date range or the number of symbols.");
+  });
 
   it("aborted_kill_switch: stopped, nothing saved, rerun after the clear", () => {
     expect(describeRefusal(env({ code: "aborted_kill_switch" }), ALL)).toBe(
@@ -110,5 +125,33 @@ describe("describeRefusal", () => {
   ])("returns undefined, without throwing, for %s", (_name, body) => {
     expect(() => describeRefusal(body, ALL)).not.toThrow();
     expect(describeRefusal(body, ALL)).toBeUndefined();
+  });
+
+  it("no refusal message tells anyone to clear, reset, turn off or disable the kill switch (D-107 policy)", () => {
+    expect(CODES.length).toBeGreaterThanOrEqual(5);
+    expect(REASONS_IN_SOURCE.length).toBeGreaterThanOrEqual(3);
+    const bodies = [
+      ...CODES.map((code) => ({ code, max_bar_symbols: 50000 })),
+      ...REASONS_IN_SOURCE.map((reason) => ({ code: "job_too_large", max_bar_symbols: 50000, reason })),
+    ];
+    for (const body of bodies) {
+      const m = describeRefusal(env(body), CODES as RefusalCode[]) as string;
+      expect(m).toBeDefined();
+      expect(m).not.toMatch(INSTRUCTS_CLEARING);
+    }
+  });
+
+  it.each([
+    "Clear the kill switch to continue.", "Please turn off the kill switch and try again.", "Turn the kill switch off.",
+    "Switch the kill switch off.", "Switch off the kill switch.", "Clearing the kill switch is required.", "Reset the kill-switch.",
+    "Release the kill switch first.", "Deactivate the kill switch.", "Unlock the kill switch.", "Lift the kill switch.",
+    "Disabling the kill switch will fix this.", "The kill switch is on; ask an admin to clear it.",
+    "Reset the kill switch first.", "Disable the kill switch.",
+  ])("the pin detects the instruction %p", (text) => {
+    expect(text).toMatch(INSTRUCTS_CLEARING);
+  });
+
+  it("the pin accepts the conditional wording of aborted_kill_switch", () => {
+    expect("Run it again after the kill switch is cleared.").not.toMatch(INSTRUCTS_CLEARING);
   });
 });
